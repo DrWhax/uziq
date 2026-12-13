@@ -216,12 +216,12 @@ actor LibraryDatabase {
         reusing existingTracks: [Track]?
     ) throws -> [Track] {
         let existingByID = existingTracks.map { Dictionary($0.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) }
-        // A filtered view only needs IDs and play counts. Reuse the snapshot's
-        // metadata and artwork storage instead of decoding the same blobs again.
-        let columns = existingByID == nil ? Self.effectiveTrackColumns : "t.id"
+        // Order and filter over IDs only. A filtered view reuses the snapshot's
+        // metadata and artwork storage; a full fetch loads rows unsorted afterwards
+        // (see loadTracks(orderedIDs:)) so SQLite never sorts artwork BLOBs.
         var sql = mostPlayedSince == nil
-            ? "SELECT \(columns) FROM tracks t LEFT JOIN track_metadata_overrides o ON o.track_id = t.id"
-            : "SELECT \(columns), COUNT(ph.id) AS play_count FROM tracks t LEFT JOIN track_metadata_overrides o ON o.track_id = t.id JOIN play_history ph ON ph.track_id = t.id"
+            ? "SELECT t.id FROM tracks t LEFT JOIN track_metadata_overrides o ON o.track_id = t.id"
+            : "SELECT t.id, COUNT(ph.id) AS play_count FROM tracks t LEFT JOIN track_metadata_overrides o ON o.track_id = t.id JOIN play_history ph ON ph.track_id = t.id"
         var bindings: [String] = []
         var conditions: [String] = []
         if let search, !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -250,23 +250,48 @@ actor LibraryDatabase {
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
         for (index, value) in bindings.enumerated() { bind(value, to: statement, index: Int32(index + 1)) }
-        var tracks: [Track] = []
+        var orderedIDs: [String] = []
+        var playCounts: [String: Int] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let idValue = sqlite3_column_text(statement, 0) else { continue }
+            let id = String(cString: idValue)
+            orderedIDs.append(id)
+            if mostPlayedSince != nil { playCounts[id] = Int(sqlite3_column_int64(statement, 1)) }
+        }
+        guard let existingByID else {
+            return try loadTracks(orderedIDs: orderedIDs, playCounts: playCounts)
+        }
+        return orderedIDs.compactMap { id in
+            guard var track = existingByID[id] else { return nil }
+            if let count = playCounts[id] { track.playCount = count }
+            return track
+        }
+    }
+
+    /// Loads full rows for IDs that were already ordered by a separate query.
+    /// Sorting or grouping rows that carry artwork BLOBs makes SQLite copy every
+    /// one of them into a temporary B-tree, which wrote the entire artwork
+    /// payload (hundreds of MB) to disk on every library refresh. Order over
+    /// IDs, then fetch the full rows here without ORDER BY or GROUP BY.
+    private func loadTracks(orderedIDs: [String], playCounts: [String: Int] = [:]) throws -> [Track] {
+        guard !orderedIDs.isEmpty else { return [] }
+        let idsJSON = String(decoding: try JSONEncoder().encode(orderedIDs), as: UTF8.self)
+        let statement = try prepare("""
+            SELECT \(Self.effectiveTrackColumns) FROM tracks t
+            LEFT JOIN track_metadata_overrides o ON o.track_id = t.id
+            WHERE t.id IN (SELECT value FROM json_each(?))
+            """)
+        defer { sqlite3_finalize(statement) }
+        bind(idsJSON, to: statement, index: 1)
+        var tracksByID: [String: Track] = [:]
+        tracksByID.reserveCapacity(orderedIDs.count)
         var artworkPool: [Data: Data] = [:]
         while sqlite3_step(statement) == SQLITE_ROW {
-            if let existingByID {
-                guard let id = sqlite3_column_text(statement, 0),
-                      var track = existingByID[String(cString: id)] else { continue }
-                if mostPlayedSince != nil { track.playCount = Int(sqlite3_column_int64(statement, 1)) }
-                tracks.append(track)
-                continue
-            }
-            tracks.append(readTrack(
-                statement,
-                playCountIndex: mostPlayedSince == nil ? nil : 26,
-                artworkPool: &artworkPool
-            ))
+            var track = readTrack(statement, artworkPool: &artworkPool)
+            if let count = playCounts[track.id] { track.playCount = count }
+            tracksByID[track.id] = track
         }
-        return tracks
+        return orderedIDs.compactMap { tracksByID[$0] }
     }
 
     @discardableResult
@@ -731,20 +756,19 @@ actor LibraryDatabase {
 
     func fetchPlaylistTracks(playlistID: String) throws -> [Track] {
         let statement = try prepare("""
-            SELECT \(Self.effectiveTrackColumns) FROM tracks t
-            LEFT JOIN track_metadata_overrides o ON o.track_id = t.id
+            SELECT t.id FROM tracks t
             JOIN playlist_tracks pt ON pt.track_id = t.id
             WHERE pt.playlist_id = ?
             ORDER BY pt.position, t.title COLLATE NOCASE
             """)
         defer { sqlite3_finalize(statement) }
         bind(playlistID, to: statement, index: 1)
-        var tracks: [Track] = []
-        var artworkPool: [Data: Data] = [:]
+        var orderedIDs: [String] = []
         while sqlite3_step(statement) == SQLITE_ROW {
-            tracks.append(readTrack(statement, artworkPool: &artworkPool))
+            guard let idValue = sqlite3_column_text(statement, 0) else { continue }
+            orderedIDs.append(String(cString: idValue))
         }
-        return tracks
+        return try loadTracks(orderedIDs: orderedIDs)
     }
 
     func addTrack(trackID: String, toPlaylist playlistID: String) throws {
@@ -864,7 +888,7 @@ actor LibraryDatabase {
         }
         let query = try SmartPlaylistSQLQuery.build(configuration: configuration, includeOrder: true)
         let statement = try prepare("""
-            SELECT \(Self.effectiveTrackColumns), COUNT(ph.id) AS play_count
+            SELECT t.id, COUNT(ph.id) AS play_count
             FROM tracks t
             LEFT JOIN track_metadata_overrides o ON o.track_id = t.id
             LEFT JOIN play_history ph ON ph.track_id = t.id
@@ -878,12 +902,15 @@ actor LibraryDatabase {
         for (index, value) in bindings.enumerated() {
             bind(value, to: statement, index: Int32(index + 1))
         }
-        var tracks: [Track] = []
-        var artworkPool: [Data: Data] = [:]
+        var orderedIDs: [String] = []
+        var playCounts: [String: Int] = [:]
         while sqlite3_step(statement) == SQLITE_ROW {
-            tracks.append(readTrack(statement, playCountIndex: 26, artworkPool: &artworkPool))
+            guard let idValue = sqlite3_column_text(statement, 0) else { continue }
+            let id = String(cString: idValue)
+            orderedIDs.append(id)
+            playCounts[id] = Int(sqlite3_column_int64(statement, 1))
         }
-        return tracks
+        return try loadTracks(orderedIDs: orderedIDs, playCounts: playCounts)
     }
 
     func removeMissingFiles() throws -> [String] {
@@ -972,6 +999,9 @@ actor LibraryDatabase {
             }
             try executeRaw(connection, "PRAGMA synchronous = NORMAL")
         }
+        // Keep sorter and temp B-tree spills off disk. Large result sets (rows carry
+        // artwork BLOBs) otherwise go to an unlinked temp file on every query.
+        try executeRaw(connection, "PRAGMA temp_store = MEMORY")
 
         let existingVersion = try pragmaInt(connection, name: "user_version")
         guard existingVersion <= currentSchemaVersion else {
@@ -1290,7 +1320,6 @@ actor LibraryDatabase {
 
     private func readTrack(
         _ statement: OpaquePointer,
-        playCountIndex: Int32? = nil,
         artworkPool: inout [Data: Data]
     ) -> Track {
         func text(_ index: Int32) -> String {
@@ -1319,7 +1348,7 @@ actor LibraryDatabase {
             acoustID: optionalText(21), addedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 22)),
             modifiedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 23)),
             isFavorite: sqlite3_column_int(statement, 25) != 0,
-            playCount: playCountIndex.map { Int(sqlite3_column_int(statement, $0)) } ?? 0
+            playCount: 0
         )
     }
 
