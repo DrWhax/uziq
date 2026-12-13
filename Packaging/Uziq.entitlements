@@ -2,6 +2,27 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<!-- App Sandbox. Music folders are read through security-scoped bookmarks
+	     the user granted; everything Uziq writes stays in its container. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.files.user-selected.read-only</key>
+	<true/>
+	<key>com.apple.security.files.bookmarks.app-scope</key>
+	<true/>
+	<!-- Jellyfin, Spotify, Bandcamp and metadata services. -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- Spotify login callback on 127.0.0.1. -->
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<!-- Optional tools from Homebrew: Chromaprint's fpcalc (AcoustID) and a
+	     stock librespot override. Read and run only. -->
+	<key>com.apple.security.temporary-exception.files.absolute-path.read-only</key>
+	<array>
+		<string>/opt/homebrew/</string>
+		<string>/usr/local/</string>
+	</array>
 	<!-- Enhanced Security (macOS 26+). Values match what Xcode 26.4 writes. -->
 	<key>com.apple.security.hardened-process</key>
 	<true/>

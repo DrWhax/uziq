@@ -21,6 +21,8 @@ mkdir -p "$contents_dir/MacOS" "$contents_dir/Resources" "$helpers_dir" "$notice
 
 cp "$binary_dir/Uziq" "$contents_dir/MacOS/Uziq"
 cp "$project_dir/Packaging/Info.plist" "$contents_dir/Info.plist"
+# Moves pre-sandbox data into the container on the first sandboxed launch.
+cp "$project_dir/Packaging/container-migration.plist" "$contents_dir/Resources/container-migration.plist"
 
 # Sandboxed artwork worker: the only part of Uziq that parses images.
 mkdir -p "$artwork_service_dir/Contents/MacOS"
@@ -88,7 +90,7 @@ plutil -lint "$contents_dir/Info.plist" "$artwork_service_dir/Contents/Info.plis
 entitlements="$project_dir/Packaging/Uziq.entitlements"
 # Sign inside out: the worker and helper first, then the app around them.
 codesign --force --options runtime --timestamp=none --sign - --entitlements "$project_dir/Packaging/ArtworkService.entitlements" "$artwork_service_dir"
-codesign --force --options runtime --timestamp=none --sign - --entitlements "$entitlements" --identifier com.crambledeggs.uziq.librespot "$helper_destination"
+codesign --force --options runtime --timestamp=none --sign - --entitlements "$project_dir/Packaging/SpotifyHelper.entitlements" --identifier com.crambledeggs.uziq.librespot "$helper_destination"
 codesign --force --options runtime --timestamp=none --sign - --entitlements "$entitlements" "$app_dir"
 codesign --verify --strict --verbose=2 "$helper_destination"
 codesign --verify --strict --verbose=2 "$artwork_service_dir"

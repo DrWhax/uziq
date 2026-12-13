@@ -28,7 +28,7 @@ struct BookmarkStore: Sendable {
         records.removeAll { $0.path == normalizedURL.path }
         records.append(Record(
             path: normalizedURL.path,
-            bookmark: try? normalizedURL.bookmarkData(options: [.withSecurityScope])
+            bookmark: try? normalizedURL.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])
         ))
         saveRecords(records)
     }
@@ -53,7 +53,7 @@ struct BookmarkStore: Sendable {
                     if stale {
                         records[index] = Record(
                             path: resolved.standardizedFileURL.path,
-                            bookmark: try? resolved.bookmarkData(options: [.withSecurityScope])
+                            bookmark: try? resolved.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])
                         )
                         changed = true
                     }
@@ -90,7 +90,7 @@ struct BookmarkStore: Sendable {
             ) else { return nil }
             return Record(
                 path: url.standardizedFileURL.path,
-                bookmark: try? url.bookmarkData(options: [.withSecurityScope])
+                bookmark: try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess])
             )
         }
         if !migrated.isEmpty { saveRecords(migrated) }

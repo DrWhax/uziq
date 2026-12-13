@@ -106,7 +106,7 @@ final class LibrespotService {
             "/opt/homebrew/bin/librespot",
             "/usr/local/bin/librespot",
             "/usr/bin/librespot",
-            FileManager.default.homeDirectoryForCurrentUser
+            UserHome.url
                 .appendingPathComponent(".cargo/bin/librespot").path
         ]
         if let path = ProcessInfo.processInfo.environment["PATH"] {

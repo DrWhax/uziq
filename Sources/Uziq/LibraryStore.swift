@@ -70,6 +70,9 @@ final class LibraryStore {
     @ObservationIgnored private var folderWatchGeneration = UUID()
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var relocatedAccessURLs: [URL] = []
+    /// Security-scoped access to each library folder, held while the app runs.
+    /// In the sandbox this is what lets Uziq read, play and watch the files.
+    @ObservationIgnored private var folderAccess: [String: URL] = [:]
 
     init(database: LibraryDatabase = LibraryDatabase(), startsAutomatically: Bool = true) {
         self.database = database
@@ -83,6 +86,7 @@ final class LibraryStore {
             }
         }
         folderRoots = bookmarks.resolvedURLs()
+        folderRoots.forEach(holdAccess(to:))
         playObserver = NotificationCenter.default.addObserver(
             forName: .uziqTrackPlayed,
             object: nil,
@@ -251,7 +255,7 @@ final class LibraryStore {
         do {
             let metadata = try await MetadataReader.read(url.standardizedFileURL)
             try await database.relocateTrack(id: id, to: url.standardizedFileURL, recoveredMetadata: metadata)
-            if let bookmark = try? url.bookmarkData(options: [.withSecurityScope]) {
+            if let bookmark = try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess]) {
                 var bookmarks = UserDefaults.standard.dictionary(forKey: "relocated-track-bookmarks") as? [String: Data] ?? [:]
                 bookmarks[id] = bookmark
                 UserDefaults.standard.set(bookmarks, forKey: "relocated-track-bookmarks")
@@ -267,6 +271,7 @@ final class LibraryStore {
     func importFolders(_ urls: [URL]) {
         for url in urls {
             let normalizedURL = url.standardizedFileURL
+            holdAccess(to: url)
             bookmarks.add(normalizedURL)
             if !folderRoots.contains(normalizedURL) { folderRoots.append(normalizedURL) }
         }
@@ -278,6 +283,14 @@ final class LibraryStore {
         bookmarks.remove(url)
         folderRoots.removeAll { $0 == url }
         configureFolderWatcher(reconcileOnStart: false)
+        folderAccess.removeValue(forKey: url.standardizedFileURL.path)?.stopAccessingSecurityScopedResource()
+    }
+
+    /// Starts security-scoped access to a library folder, once per folder.
+    private func holdAccess(to url: URL) {
+        let path = url.standardizedFileURL.path
+        guard folderAccess[path] == nil, url.startAccessingSecurityScopedResource() else { return }
+        folderAccess[path] = url
     }
 
     func setFolderWatchingEnabled(_ enabled: Bool) {

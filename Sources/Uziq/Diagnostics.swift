@@ -58,10 +58,11 @@ final class DiagnosticsLog: @unchecked Sendable {
     }
 
     nonisolated static func redact(_ value: String) -> String {
+        // The container path starts with the real home path, so replace it first.
         var redacted = value.replacingOccurrences(
             of: FileManager.default.homeDirectoryForCurrentUser.path,
             with: "~"
-        )
+        ).replacingOccurrences(of: UserHome.url.path, with: "~")
         let patterns = [
             "(?i)(access_token|refresh_token|authorization|password|secret)([=: ]+)[^\\s,;]+",
             "(?i)(bearer\\s+)[A-Za-z0-9._~-]+",
@@ -393,4 +394,15 @@ final class DiskWriteMonitor: @unchecked Sendable {
                 + activities.summary(since: now.addingTimeInterval(-warning.span), windowBytes: warning.bytes)
         )
     }
+}
+
+/// The user's real home folder. In the App Sandbox, `homeDirectoryForCurrentUser`
+/// and `NSHomeDirectory()` return the app's container instead.
+enum UserHome {
+    static let url: URL = {
+        if let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir {
+            return URL(fileURLWithPath: String(cString: directory), isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }()
 }
