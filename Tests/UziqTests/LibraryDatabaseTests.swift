@@ -1,6 +1,7 @@
 import XCTest
 import SQLite3
 @testable import Uziq
+@testable import UziqAudioService
 
 final class LibraryDatabaseTests: XCTestCase {
     func testLocateCanRecoverATrackAlreadyRemovedByFolderReconciliation() async throws {
@@ -621,7 +622,7 @@ final class LibraryDatabaseTests: XCTestCase {
         try flac.write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
 
-        let metadata = try await MetadataReader.read(url)
+        let metadata = try await MetadataReader.read(url, worker: AudioWorker(localService: AudioService()))
         XCTAssertEqual(metadata.title, "Tagged Track")
         XCTAssertEqual(metadata.artist, "Tagged Artist")
         XCTAssertEqual(metadata.album, "Tagged Album")

@@ -349,12 +349,26 @@ struct GenreGroup: Identifiable, Hashable, Sendable {
     let albums: [AlbumGroup]
     let trackCount: Int
 
+    /// A track tagged with several genres ("Indie Rock; Pop") is listed
+    /// under each of them.
     static func grouped(_ tracks: [Track]) -> [GenreGroup] {
-        Dictionary(grouping: tracks, by: { $0.genre.isEmpty ? "Unknown Genre" : $0.genre })
+        var byGenre: [String: [Track]] = [:]
+        for track in tracks {
+            for name in genres(of: track.genre) { byGenre[name, default: []].append(track) }
+        }
+        return byGenre
             .map { name, tracks in
                 GenreGroup(id: name, name: name, albums: AlbumGroup.grouped(tracks), trackCount: tracks.count)
             }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    static func genres(of value: String) -> [String] {
+        var seen = Set<String>()
+        let names = value.split(separator: ";")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+        return names.isEmpty ? ["Unknown Genre"] : names
     }
 }
 
