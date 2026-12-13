@@ -141,30 +141,33 @@ struct MiniPlayerView: View {
                     .buttonStyle(.plain)
 
                     Spacer()
-                    HStack(spacing: 12) {
-                        PlayerLibraryMenu(compact: true)
-                        Button(action: toggleCurrentTrackLike) {
-                            Image(systemName: isCurrentTrackLiked ? "heart.fill" : "heart")
-                                .foregroundStyle(isCurrentTrackLiked ? .pink : .secondary)
-                                .frame(width: 34, height: 34).background(.quaternary, in: Circle())
+                    VStack(alignment: .trailing, spacing: 8) {
+                        HStack(spacing: 12) {
+                            PlayerLibraryMenu(compact: true)
+                            Button(action: toggleCurrentTrackLike) {
+                                Image(systemName: isCurrentTrackLiked ? "heart.fill" : "heart")
+                                    .foregroundStyle(isCurrentTrackLiked ? .pink : .secondary)
+                                    .frame(width: 34, height: 34).background(.quaternary, in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(
+                                queue.currentItem == nil || queue.currentItem?.source == .spotify ||
+                                (queue.currentItem?.source == .jellyfin && queue.currentItem?.jellyfinItem.map(jellyfin.isUpdatingFavorite) == true)
+                            )
+                            ReplayTrackButton()
+                            RandomPlaybackMenu()
+                            Button(action: onOpenLyrics) {
+                                Image(systemName: "text.quote")
+                                    .frame(width: 34, height: 34).background(.quaternary, in: Circle())
+                            }
+                            .buttonStyle(.plain).help("Show Lyrics")
+                            Button(action: onOpenQueue) {
+                                Image(systemName: "list.bullet.rectangle")
+                                    .frame(width: 34, height: 34).background(.quaternary, in: Circle())
+                            }
+                            .buttonStyle(.plain).help("Show Up Next")
                         }
-                        .buttonStyle(.plain)
-                        .disabled(
-                            queue.currentItem == nil || queue.currentItem?.source == .spotify ||
-                            (queue.currentItem?.source == .jellyfin && queue.currentItem?.jellyfinItem.map(jellyfin.isUpdatingFavorite) == true)
-                        )
-                        ReplayTrackButton()
-                        RandomPlaybackMenu()
-                        Button(action: onOpenLyrics) {
-                            Image(systemName: "text.quote")
-                                .frame(width: 34, height: 34).background(.quaternary, in: Circle())
-                        }
-                        .buttonStyle(.plain).help("Show Lyrics")
-                        Button(action: onOpenQueue) {
-                            Image(systemName: "list.bullet.rectangle")
-                                .frame(width: 34, height: 34).background(.quaternary, in: Circle())
-                        }
-                        .buttonStyle(.plain).help("Show Up Next")
+                        MiniVolumeControl()
                     }
                 }
                 PlayerTransportControls()
@@ -211,6 +214,39 @@ struct MiniPlayerView: View {
         }
         guard let track = playback.currentTrack else { return }
         track.id.hasPrefix("bandcamp-") ? bandcamp.toggleSaved(track) : library.toggleFavorite(track)
+    }
+}
+
+private struct MiniVolumeControl: View {
+    @Environment(PlaybackQueueStore.self) private var queue
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: volumeSymbol)
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+            Slider(
+                value: Binding(
+                    get: { Double(queue.volume) },
+                    set: { queue.volume = Float($0) }
+                ),
+                in: 0...1
+            )
+            .controlSize(.small)
+            .frame(width: 180)
+        }
+        .help("Volume")
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Volume")
+    }
+
+    private var volumeSymbol: String {
+        switch queue.volume {
+        case 0: "speaker.slash.fill"
+        case ..<0.34: "speaker.wave.1.fill"
+        case ..<0.67: "speaker.wave.2.fill"
+        default: "speaker.wave.3.fill"
+        }
     }
 }
 

@@ -358,11 +358,19 @@ extension SpotifyStore {
         desiredVolume = min(1, max(0, normalizedVolume))
         if librespot.isDirectPlaybackActive, librespot.setVolume(desiredVolume) { return }
         guard isAuthorized, isUziqPlaybackActive, spotifyRequestsAllowed(reportError: false) else { return }
-        api.setVolume(to: Int((desiredVolume * 100).rounded()), deviceId: uziqDeviceID)
-            .receive(on: DispatchQueue.main)
-            .sinkOneShot(in: oneShotSubscriptions) { [weak self] completion in
-                if case .failure(let error) = completion { self?.handleAPIError(error) }
-            } receiveValue: { }
+        // A slider drag changes the volume many times a second. Send only the
+        // value it settles on, to stay clear of Web API rate limits.
+        volumeRequestTask?.cancel()
+        volumeRequestTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled,
+                  isAuthorized, isUziqPlaybackActive, spotifyRequestsAllowed(reportError: false) else { return }
+            api.setVolume(to: Int((desiredVolume * 100).rounded()), deviceId: uziqDeviceID)
+                .receive(on: DispatchQueue.main)
+                .sinkOneShot(in: oneShotSubscriptions) { [weak self] completion in
+                    if case .failure(let error) = completion { self?.handleAPIError(error) }
+                } receiveValue: { }
+        }
     }
 
     func refreshPlayback() {

@@ -116,11 +116,18 @@ final class PlaybackUsabilityTests: XCTestCase {
         try Data(#"{"itemID":"\#(first.id.uuidString)","position":99}"#.utf8).write(to: checkpointURL)
         XCTAssertNotEqual(PlaybackQueueStore(sessionURL: url).restoredPosition, 99)
 
+        // Volume changes (slider drags) also go to the checkpoint only.
+        queue.volume = 0.3
+        queue.volume = 0.35
+        XCTAssertEqual(try Data(contentsOf: url), sessionAfterReplace)
+        XCTAssertEqual(PlaybackQueueStore(sessionURL: url).volume, 0.35, accuracy: 0.001)
+
         // A real change rewrites the session and drops the stale checkpoint.
         queue.repeatMode = .all
         XCTAssertNotEqual(try Data(contentsOf: url), sessionAfterReplace)
         XCTAssertFalse(FileManager.default.fileExists(atPath: checkpointURL.path))
         XCTAssertEqual(PlaybackQueueStore(sessionURL: url).repeatMode, .all)
+        XCTAssertEqual(PlaybackQueueStore(sessionURL: url).volume, 0.35, accuracy: 0.001)
     }
 
     private func item(_ id: String) -> UnifiedQueueItem {
