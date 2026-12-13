@@ -85,6 +85,7 @@ final class AudioWorkerTests: XCTestCase {
         XCTAssertEqual(source.format.sampleRate, 44_100)
         XCTAssertEqual(source.format.channelCount, 2)
         XCTAssertEqual(source.length, 88_200)
+        XCTAssertEqual(source.description.decoder, "uziq", "WAV uses Uziq's own decoder")
         let decoded = try await decodeAll(source)
         XCTAssertEqual(decoded, try referenceSamples(url))
     }
@@ -100,6 +101,7 @@ final class AudioWorkerTests: XCTestCase {
         let m4a = try encode(wav, format: "m4af", codec: "aac", name: "tone.m4a")
         let aacSource = try await DecodedAudioSource.open(m4a, worker: worker)
         XCTAssertEqual(aacSource.description.codec, "AAC")
+        XCTAssertEqual(aacSource.description.decoder, "uziq", "AAC-LC uses Uziq's own decoder")
         let aacDecoded = try await decodeAll(aacSource)
         let reference = try referenceSamples(m4a)
         XCTAssertEqual(aacDecoded.map(\.count), reference.map(\.count))
