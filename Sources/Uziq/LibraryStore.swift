@@ -43,7 +43,6 @@ final class LibraryStore {
     private(set) var folderWatchMessage: String?
     var matchingTrackID: String?
     var playlists: [PlaylistSummary] = []
-    private(set) var smartPlaylists: [SmartPlaylistSummary] = []
     var favoriteTrackIDs: Set<String> = []
     private(set) var recentlyPlayedArtists: [RecentArtistPlay] = []
     private(set) var recentListeningHistory: [ListeningHistoryItem] = []
@@ -97,7 +96,6 @@ final class LibraryStore {
                     if recorded {
                         await self.refresh()
                         await self.loadRecentlyPlayedArtists()
-                        await self.loadSmartPlaylists()
                     }
                 } catch {
                     self.lastError = error.localizedDescription
@@ -119,7 +117,6 @@ final class LibraryStore {
             await loadListeningHistory()
             await loadFavoriteTrackIDs()
             await loadPlaylists()
-            await loadSmartPlaylists()
             await loadArtistArtwork()
             await loadArtistProfiles()
             isInitialLoadComplete = true
@@ -192,7 +189,6 @@ final class LibraryStore {
         do {
             try await database.applyMetadataOverrides(trackIDs: trackIDs, changes: changes)
             await refresh()
-            await loadSmartPlaylists()
             return true
         } catch {
             lastError = error.localizedDescription
@@ -205,7 +201,6 @@ final class LibraryStore {
         do {
             try await database.clearMetadataOverrides(trackIDs: trackIDs)
             await refresh()
-            await loadSmartPlaylists()
             return true
         } catch {
             lastError = error.localizedDescription
@@ -321,7 +316,6 @@ final class LibraryStore {
                 let removedPaths = try await database.removeMissingFiles()
                 notifyPlaybackOfRemovedFiles(removedPaths)
                 await refresh()
-                await loadSmartPlaylists()
                 scanMessage = "Indexed \(discovered.count) audio files"
             } catch {
                 lastError = error.localizedDescription
@@ -421,7 +415,6 @@ final class LibraryStore {
                 }
                 if changedCount > 0 || removedCount > 0 {
                     await refresh()
-                    await loadSmartPlaylists()
                 }
                 guard folderWatchGeneration == generation, !Task.isCancelled else { return }
                 if changedCount > 0 || removedCount > 0 {
@@ -439,7 +432,6 @@ final class LibraryStore {
             } catch is CancellationError {
                 if changedCount > 0 || removedCount > 0 {
                     await refresh()
-                    await loadSmartPlaylists()
                 }
                 return
             } catch {
@@ -870,7 +862,6 @@ final class LibraryStore {
                 try await database.toggleFavorite(trackID: track.id)
                 await refresh()
                 await loadFavoriteTrackIDs()
-                await loadSmartPlaylists()
             } catch {
                 if favoriteTrackIDs.contains(track.id) {
                     favoriteTrackIDs.remove(track.id)
@@ -895,74 +886,6 @@ final class LibraryStore {
             playlists = try await database.fetchPlaylists()
         } catch {
             lastError = error.localizedDescription
-        }
-    }
-
-    func loadSmartPlaylists() async {
-        do {
-            smartPlaylists = try await database.fetchSmartPlaylists()
-        } catch {
-            lastError = error.localizedDescription
-        }
-    }
-
-    @discardableResult
-    func createSmartPlaylist(
-        name: String,
-        configuration: SmartPlaylistConfiguration
-    ) async -> SmartPlaylistSummary? {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, configuration.isValid else { return nil }
-        do {
-            let playlist = try await database.createSmartPlaylist(
-                name: trimmed,
-                configuration: configuration
-            )
-            await loadSmartPlaylists()
-            return playlist
-        } catch {
-            lastError = error.localizedDescription
-            return nil
-        }
-    }
-
-    @discardableResult
-    func updateSmartPlaylist(
-        _ playlist: SmartPlaylistSummary,
-        name: String,
-        configuration: SmartPlaylistConfiguration
-    ) async -> SmartPlaylistSummary? {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, configuration.isValid else { return nil }
-        do {
-            let updated = try await database.updateSmartPlaylist(
-                id: playlist.id,
-                name: trimmed,
-                configuration: configuration
-            )
-            await loadSmartPlaylists()
-            return updated
-        } catch {
-            lastError = error.localizedDescription
-            return nil
-        }
-    }
-
-    func deleteSmartPlaylist(_ playlist: SmartPlaylistSummary) async {
-        do {
-            try await database.deleteSmartPlaylist(id: playlist.id)
-            await loadSmartPlaylists()
-        } catch {
-            lastError = error.localizedDescription
-        }
-    }
-
-    func smartPlaylistTracks(_ playlist: SmartPlaylistSummary) async -> [Track] {
-        do {
-            return try await database.fetchSmartPlaylistTracks(configuration: playlist.configuration)
-        } catch {
-            lastError = error.localizedDescription
-            return []
         }
     }
 
@@ -1042,7 +965,6 @@ final class LibraryStore {
                 }
                 try await database.updateMatch(trackID: track.id, result: result)
                 await refresh()
-                await loadSmartPlaylists()
             } catch {
                 lastError = error.localizedDescription
             }
