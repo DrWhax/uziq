@@ -75,8 +75,9 @@ iconutil -c icns "$iconset_dir" -o "$contents_dir/Resources/AppIcon.icns"
 rm -rf "$iconset_dir"
 
 plutil -lint "$contents_dir/Info.plist" >/dev/null
-codesign --force --options runtime --timestamp=none --sign - --identifier com.crambledeggs.uziq.librespot "$helper_destination"
-codesign --force --options runtime --timestamp=none --sign - "$app_dir"
+entitlements="$project_dir/Packaging/Uziq.entitlements"
+codesign --force --options runtime --timestamp=none --sign - --entitlements "$entitlements" --identifier com.crambledeggs.uziq.librespot "$helper_destination"
+codesign --force --options runtime --timestamp=none --sign - --entitlements "$entitlements" "$app_dir"
 codesign --verify --strict --verbose=2 "$helper_destination"
 codesign --verify --deep --strict --verbose=2 "$app_dir"
 echo "Bundled $helper_name from $librespot_source ($helper_archs)"
