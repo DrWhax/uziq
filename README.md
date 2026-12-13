@@ -41,7 +41,7 @@ To create family-distribution artifacts without an Apple signing certificate:
 ./Scripts/package-release.sh release
 ```
 
-This creates a versioned DMG, ZIP, and SHA-256 checksum file in `dist/`. On the destination Mac, drag Uziq into Applications, then Control-click it and choose **Open** for the first launch. This one-time approval is required because an ad-hoc-signed app is not Apple-notarized.
+This creates a versioned DMG, ZIP, and SHA-256 checksum file in `dist/`. On the destination Mac, drag Uziq into Applications and open it. macOS blocks the first launch: open **System Settings → Privacy & Security** and click **Open Anyway**. This one-time approval is required because an ad-hoc-signed app is not Apple-notarized.
 
 ## Playback controls
 

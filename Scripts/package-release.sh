@@ -48,7 +48,7 @@ if spctl --assess --type execute --verbose=2 "$app_dir" 2>/dev/null; then
     echo "Gatekeeper accepted the app."
 else
     echo "Gatekeeper reports an unidentified developer, as expected for an ad-hoc signature."
-    echo "On first launch, Control-click Uziq and choose Open."
+    echo "On first launch, open Uziq, then choose Open Anyway in System Settings > Privacy & Security."
 fi
 
 echo

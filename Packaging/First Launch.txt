@@ -2,12 +2,15 @@ Installing Uziq
 ===============
 
 1. Drag Uziq into the Applications folder.
-2. In Applications, Control-click Uziq and choose Open.
-3. Confirm Open in the security prompt.
+2. Open Uziq from Applications. macOS says it cannot verify the app.
+   Click Done.
+3. Open System Settings > Privacy & Security.
+4. Scroll to Security and click Open Anyway next to the Uziq message.
+5. Confirm with your password or Touch ID, then click Open Anyway.
 
-The extra first-launch step is required because this family build is ad-hoc
-signed rather than notarized with an Apple Developer ID certificate. After the
-first approval, Uziq can be opened normally from Applications or the Dock.
+This extra step is required because this build is ad-hoc signed and not
+notarized with an Apple Developer ID certificate. After the first approval,
+Uziq opens normally from Applications or the Dock.
 
-Uziq requires macOS 15 or newer. This package includes its Spotify playback
-helper; no separate librespot installation or binary selection is required.
+Uziq requires macOS 15 or newer on Apple silicon. This package includes its
+Spotify playback helper; no separate librespot installation is required.
