@@ -54,31 +54,45 @@ struct ContentView: View {
 
     var body: some View {
         @Bindable var library = library
-        VStack(spacing: 0) {
-            NavigationSplitView {
-                SidebarView()
-            } detail: {
-                LibraryContentView()
-                    .id(library.selectedSection)
+        // The Up Next / Lyrics panel is a plain trailing view rather than
+        // SwiftUI's `.inspector`. On macOS 27, `.inspector` wraps this content
+        // in a second NSSplitViewController around the NavigationSplitView, and
+        // the two split views can keep re-invalidating each other's minimum
+        // sizes until AppKit aborts with "more Update Constraints in Window
+        // passes than there are views in the window".
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                NavigationSplitView {
+                    SidebarView()
+                } detail: {
+                    LibraryContentView()
+                        .id(library.selectedSection)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                Divider()
+                PlaybackRecoveryBar()
+                MiniPlayerView(
+                    onOpen: { showingNowPlaying = true },
+                    onOpenQueue: { toggleInspector(.queue) },
+                    onOpenLyrics: { toggleInspector(.lyrics) }
+                )
+
+                if library.isScanning {
+                    ScanProgressView()
+                } else if library.isEnrichingArtistArtwork {
+                    ArtistArtworkProgressView()
+                } else if library.isEnrichingArtwork {
+                    ArtworkProgressView()
+                } else if let scanMessage = library.scanMessage {
+                    ScanStatusView(message: scanMessage)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Divider()
-            PlaybackRecoveryBar()
-            MiniPlayerView(
-                onOpen: { showingNowPlaying = true },
-                onOpenQueue: { toggleInspector(.queue) },
-                onOpenLyrics: { toggleInspector(.lyrics) }
-            )
-
-            if library.isScanning {
-                ScanProgressView()
-            } else if library.isEnrichingArtistArtwork {
-                ArtistArtworkProgressView()
-            } else if library.isEnrichingArtwork {
-                ArtworkProgressView()
-            } else if let scanMessage = library.scanMessage {
-                ScanStatusView(message: scanMessage)
+            if playerInspector != nil {
+                PlayerSidePanel {
+                    playerInspectorView
+                }
             }
         }
         .toolbar {
@@ -98,10 +112,6 @@ struct ContentView: View {
                 }
                 .help(playerInspector == .queue ? "Hide Up Next" : "Show Up Next")
             }
-        }
-        .inspector(isPresented: inspectorPresented) {
-            playerInspectorView
-                .inspectorColumnWidth(min: 300, ideal: 360, max: 480)
         }
         .onChange(of: globalSearchText) { _, newValue in
             guard searchProvider == .local else { return }
@@ -194,13 +204,6 @@ struct ContentView: View {
         Binding(
             get: { queue.error != nil },
             set: { if !$0 { queue.clearError() } }
-        )
-    }
-
-    private var inspectorPresented: Binding<Bool> {
-        Binding(
-            get: { playerInspector != nil },
-            set: { if !$0 { playerInspector = nil } }
         )
     }
 
@@ -315,6 +318,57 @@ struct ContentView: View {
         }
     }
 }
+
+/// Trailing Up Next / Lyrics panel, resizable from its leading edge within the
+/// bounds the former inspector column used.
+private struct PlayerSidePanel<Content: View>: View {
+    private static var widthRange: ClosedRange<CGFloat> { 300...480 }
+
+    @AppStorage("player-side-panel-width") private var storedWidth: Double = 360
+    @State private var dragStartWidth: CGFloat?
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Divider()
+                .overlay { resizeHandle }
+            content
+                .frame(width: width)
+                .frame(maxHeight: .infinity)
+        }
+        .background(.windowBackground)
+    }
+
+    private var width: CGFloat {
+        Self.clamped(CGFloat(storedWidth))
+    }
+
+    private var resizeHandle: some View {
+        Color.clear
+            .frame(width: 8)
+            .frame(maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .pointerStyle(.frameResize(position: .leading))
+            .gesture(
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                    .onChanged { value in
+                        let start = dragStartWidth ?? width
+                        dragStartWidth = start
+                        storedWidth = Double(Self.clamped(start - value.translation.width))
+                    }
+                    .onEnded { _ in dragStartWidth = nil }
+            )
+    }
+
+    private static func clamped(_ width: CGFloat) -> CGFloat {
+        min(max(width, widthRange.lowerBound), widthRange.upperBound)
+    }
+}
+
 struct SidebarView: View {
     @Environment(LibraryStore.self) private var library
 
