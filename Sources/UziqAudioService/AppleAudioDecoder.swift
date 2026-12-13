@@ -93,7 +93,7 @@ final class AppleAudioDecoder: AudioDecoder {
             codec: Self.codecName(fileFormat.mFormatID),
             sampleRate: Int(fileFormat.mSampleRate.rounded()),
             channels: channels,
-            bitsPerSample: fileFormat.mBitsPerChannel > 0 ? Int(fileFormat.mBitsPerChannel) : nil,
+            bitsPerSample: Self.bitDepth(of: fileID, format: fileFormat),
             totalFrames: frames > 0 ? frames : nil,
             bitrate: seconds > 0 ? Int(Double(source.length) * 8 / seconds) : nil
         )
@@ -130,6 +130,17 @@ final class AppleAudioDecoder: AudioDecoder {
         guard let extAudioFile else { return }
         let status = ExtAudioFileSeek(extAudioFile, max(0, frame))
         guard status == noErr else { throw .malformed("AudioToolbox seek failed (\(status))") }
+    }
+
+    /// Lossless compressed formats report 0 bits per channel; their source
+    /// bit depth is a separate property, negative for float sources.
+    private static func bitDepth(of fileID: AudioFileID, format: AudioStreamBasicDescription) -> Int? {
+        if format.mBitsPerChannel > 0 { return Int(format.mBitsPerChannel) }
+        var depth: Int32 = 0
+        var size = UInt32(MemoryLayout<Int32>.size)
+        guard AudioFileGetProperty(fileID, kAudioFilePropertySourceBitDepth, &size, &depth) == noErr,
+              (1...64).contains(abs(depth)) else { return nil }
+        return Int(abs(depth))
     }
 
     private static func typeHint(for fileExtension: String) -> AudioFileTypeID {
