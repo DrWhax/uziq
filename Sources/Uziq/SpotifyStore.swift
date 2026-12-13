@@ -54,6 +54,8 @@ final class SpotifyStore {
     var directPlaybackInput = ""
     var isAuthorized = false
     var profileName: String?
+    /// Subscription level from the Web API profile: "premium", "free" or "open".
+    var accountProduct: String?
     var playlists: [SpotifyCatalogItem] = []
     var likedSongs: [SpotifyCatalogItem] = []
     var likedSongsTotal = 0
@@ -145,6 +147,7 @@ final class SpotifyStore {
         )
         if let snapshot = libraryCache.load(clientID: clientID) {
             profileName = snapshot.profileName
+            accountProduct = snapshot.accountProduct
             playlists = snapshot.playlists
             likedSongs = snapshot.likedSongs
             likedSongsTotal = snapshot.likedSongsTotal
@@ -299,6 +302,7 @@ final class SpotifyStore {
         closeDetail()
         isAuthorized = false
         profileName = nil
+        accountProduct = nil
         playlists = []
         likedSongs = []
         likedSongsTotal = 0
@@ -313,10 +317,25 @@ final class SpotifyStore {
         librespot.signOut()
     }
 
+    /// Fetches only the profile, for the Premium check, without reloading the library.
+    private func loadAccountProduct() {
+        api.currentUserProfile()
+            .receive(on: DispatchQueue.main)
+            .sinkOneShot(in: oneShotSubscriptions) { [weak self] completion in
+                if case .failure(let error) = completion { self?.handleAPIError(error) }
+            } receiveValue: { [weak self] profile in
+                guard let self, isAuthorized else { return }
+                accountProduct = profile.product
+                persistLibrarySnapshot(markFresh: false)
+            }
+    }
+
     func loadAccount(force: Bool = false) {
         guard isAuthorized, spotifyRequestsAllowed(), accountLoadCancellable == nil else { return }
         if !force, let librarySnapshotDate,
            Date.now.timeIntervalSince(librarySnapshotDate) < SpotifyLibrarySnapshot.refreshInterval {
+            // Snapshots cached before the account type was stored lack it.
+            if accountProduct == nil { loadAccountProduct() }
             return
         }
         isLoadingAccount = true
@@ -333,6 +352,7 @@ final class SpotifyStore {
             } receiveValue: { [weak self] profile, page in
                 guard let self else { return }
                 profileName = profile.displayName ?? profile.id
+                accountProduct = profile.product
                 playlists = page.items
                     .filter { $0.owner?.id == profile.id }
                     .map(Self.catalogItem)

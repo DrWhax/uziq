@@ -131,6 +131,15 @@ private struct SpotifyBrowseView: View {
                         .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
                 }
 
+                if spotify.hasNonPremiumAccount {
+                    Label(SpotifyStore.premiumRequiredMessage, systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                        .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                }
+
                 if spotify.librespot.supportsDirectControl {
                     VStack(alignment: .leading, spacing: 9) {
                         Label("Stream directly through Uziq", systemImage: "link")

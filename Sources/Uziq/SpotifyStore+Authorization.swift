@@ -43,6 +43,7 @@ extension SpotifyStore {
         )
         isAuthorized = false
         profileName = nil
+        accountProduct = nil
         playlists = []
         likedSongs = []
         likedSongsTotal = 0
@@ -154,7 +155,8 @@ extension SpotifyStore {
             playlists: playlists,
             likedSongs: likedSongs,
             likedSongsTotal: likedSongsTotal,
-            topArtists: topArtists
+            topArtists: topArtists,
+            accountProduct: accountProduct
         )
         let libraryCache = libraryCache
         Task.detached(priority: .utility) {

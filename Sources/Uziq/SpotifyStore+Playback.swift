@@ -58,6 +58,17 @@ extension SpotifyStore {
         playback = nil
     }
 
+    /// librespot streams only with Spotify Premium.
+    nonisolated static func isNonPremium(product: String?) -> Bool {
+        guard let product else { return false }
+        return product.lowercased() != "premium"
+    }
+
+    var hasNonPremiumAccount: Bool { Self.isNonPremium(product: accountProduct) }
+
+    nonisolated static let premiumRequiredMessage =
+        "Your Spotify account is not Premium. Uziq can show your library, but playback through Uziq requires Spotify Premium."
+
     nonisolated static func helperControlsPlaybackSequence(
         isDirectPlaybackActive: Bool,
         isSpotifyPlaybackSuppressed: Bool,

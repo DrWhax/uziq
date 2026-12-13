@@ -399,4 +399,19 @@ final class SpotifyTests: XCTestCase {
         XCTAssertEqual(item.kind, .playlist)
         XCTAssertNil(item.itemCount)
     }
+
+    func testNonPremiumDetectionUsesWebAPIProduct() {
+        XCTAssertFalse(SpotifyStore.isNonPremium(product: nil))
+        XCTAssertFalse(SpotifyStore.isNonPremium(product: "premium"))
+        XCTAssertFalse(SpotifyStore.isNonPremium(product: "Premium"))
+        XCTAssertTrue(SpotifyStore.isNonPremium(product: "free"))
+        XCTAssertTrue(SpotifyStore.isNonPremium(product: "open"))
+    }
+
+    func testLibrarySnapshotFromOlderVersionDecodesWithoutAccountProduct() throws {
+        let json = #"{"clientID":"c","savedAt":0,"profileName":"Listener","playlists":[],"likedSongs":[],"likedSongsTotal":0,"topArtists":[]}"#
+        let snapshot = try JSONDecoder().decode(SpotifyLibrarySnapshot.self, from: Data(json.utf8))
+        XCTAssertNil(snapshot.accountProduct)
+        XCTAssertEqual(snapshot.profileName, "Listener")
+    }
 }

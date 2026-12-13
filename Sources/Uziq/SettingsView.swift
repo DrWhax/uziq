@@ -420,6 +420,11 @@ struct SettingsView: View {
                             .disabled(!spotify.isConfigured)
                     }
                 }
+                if spotify.isAuthorized && spotify.hasNonPremiumAccount {
+                    Label(SpotifyStore.premiumRequiredMessage, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
 
                 Divider()
 

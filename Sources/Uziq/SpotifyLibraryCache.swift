@@ -10,6 +10,8 @@ struct SpotifyLibrarySnapshot: Codable, Sendable {
     let likedSongs: [SpotifyCatalogItem]
     let likedSongsTotal: Int
     let topArtists: [SpotifyCatalogItem]
+    /// Optional so snapshots saved by older versions still decode.
+    var accountProduct: String? = nil
 
     func isFresh(at date: Date = .now) -> Bool {
         date.timeIntervalSince(savedAt) < Self.refreshInterval
