@@ -1183,6 +1183,8 @@ final class PlaybackQueueStore {
     }
 
     private func persistSession() {
+        let diskMark = DiskWriteMonitor.mark()
+        defer { DiskWriteMonitor.shared.attribute(.playbackSession, since: diskMark) }
         guard let structure = encodedSessionStructure() else { return }
         // Only the position moved (pause, resume, periodic checkpoint): keep the
         // large session file and write the small position checkpoint instead.

@@ -306,8 +306,11 @@ final class LibraryStore {
         isScanning = true
         lastError = nil
         scanMessage = "Starting library rescan…"
+        DiagnosticsLog.shared.record("library", "Library rescan started")
         let roots = folderRoots
         Task {
+            let diskMark = DiskWriteMonitor.mark()
+            defer { DiskWriteMonitor.shared.attribute(.libraryRescan, since: diskMark) }
             let discovered = await scanner.scan(roots: roots) { [weak self] progress in
                 Task { @MainActor in self?.scanProgress = progress }
             }
@@ -396,6 +399,8 @@ final class LibraryStore {
         folderWatchMessage = "Checking library folder changes…"
         folderReconciliationTask = Task { [weak self] in
             guard let self else { return }
+            let diskMark = DiskWriteMonitor.mark()
+            defer { DiskWriteMonitor.shared.attribute(.folderChanges, since: diskMark) }
             var changedCount = 0
             var removedCount = 0
             var inaccessibleRoots: [URL] = []
@@ -418,6 +423,10 @@ final class LibraryStore {
                 }
                 guard folderWatchGeneration == generation, !Task.isCancelled else { return }
                 if changedCount > 0 || removedCount > 0 {
+                    DiagnosticsLog.shared.record(
+                        "library",
+                        "Folder changes applied: \(changedCount) changed, \(removedCount) removed"
+                    )
                     await loadFavoriteTrackIDs()
                     await loadPlaylists()
                     startArtworkEnrichment()
@@ -458,6 +467,8 @@ final class LibraryStore {
         guard artworkTask == nil, !isScanning else { return }
         artworkTask = Task { [weak self] in
             guard let self else { return }
+            let diskMark = DiskWriteMonitor.mark()
+            defer { DiskWriteMonitor.shared.attribute(.albumArtwork, since: diskMark) }
             // Reuse the current snapshot so embedded artwork buffers stay shared. A fresh
             // database fetch can otherwise duplicate the entire artwork payload in memory.
             let allTracks = tracks
@@ -523,6 +534,8 @@ final class LibraryStore {
         guard artistArtworkTask == nil, !isScanning, !lastFMAPIKey.isEmpty else { return }
         artistArtworkTask = Task { [weak self] in
             guard let self else { return }
+            let diskMark = DiskWriteMonitor.mark()
+            defer { DiskWriteMonitor.shared.attribute(.artistArtwork, since: diskMark) }
             // The store already owns a complete snapshot; avoid loading every artwork BLOB
             // again merely to derive the list of artists.
             let allTracks = tracks
@@ -616,6 +629,8 @@ final class LibraryStore {
     }
 
     func refresh() async {
+        let diskMark = DiskWriteMonitor.mark()
+        defer { DiskWriteMonitor.shared.attribute(.libraryRefresh, since: diskMark) }
         let generation = UUID()
         refreshGeneration = generation
         let section = selectedSection

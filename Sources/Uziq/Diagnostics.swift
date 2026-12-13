@@ -131,6 +131,7 @@ enum DiagnosticsReport {
             "Processor count: \(process.processorCount)",
             "System memory: \(ByteCountFormatter.string(fromByteCount: Int64(process.physicalMemory), countStyle: .memory))",
             "Process resident memory: \(processResidentMemory)",
+            "Disk writes since launch: \(DiskWriteMonitor.bytesWrittenSinceLaunch().map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "Unknown")",
             "",
             "Library",
             "Tracks: \(library.tracks.count)",
@@ -213,5 +214,183 @@ enum DiagnosticsReport {
     nonisolated private static func yesNo(_ value: Bool) -> String { value ? "Yes" : "No" }
     nonisolated private static func byteCount(_ value: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
+}
+
+/// Sliding one-hour window over the process's cumulative disk writes. Normal use
+/// writes a few MB an hour; a bug that rewrites the library or spills large
+/// queries to temp files writes hundreds of MB, which is easy to miss.
+struct DiskWriteWindow: Sendable {
+    static let defaultThresholdBytes: UInt64 = 250 * 1_024 * 1_024
+
+    let window: TimeInterval
+    let thresholdBytes: UInt64
+    private var samples: [(date: Date, bytes: UInt64)] = []
+    private var lastWarning: Date?
+
+    init(window: TimeInterval = 60 * 60, thresholdBytes: UInt64 = defaultThresholdBytes) {
+        self.window = window
+        self.thresholdBytes = thresholdBytes
+    }
+
+    /// Adds a cumulative byte count. Returns the bytes written within the window
+    /// when they exceed the threshold, at most once per window.
+    mutating func record(cumulativeBytes bytes: UInt64, at date: Date) -> (bytes: UInt64, span: TimeInterval)? {
+        samples.append((date, bytes))
+        // Keep one sample at or before the window start so the span covers the full window.
+        while samples.count > 1, date.timeIntervalSince(samples[1].date) >= window {
+            samples.removeFirst()
+        }
+        guard let oldest = samples.first, bytes >= oldest.bytes else { return nil }
+        let written = bytes - oldest.bytes
+        guard written > thresholdBytes else { return nil }
+        if let lastWarning, date.timeIntervalSince(lastWarning) < window { return nil }
+        lastWarning = date
+        return (written, date.timeIntervalSince(oldest.date))
+    }
+}
+
+/// App activities whose disk writes are measured, so a high-write warning can
+/// say where the bytes went.
+enum DiskWriteActivity: String, CaseIterable, Sendable {
+    case libraryRefresh
+    case libraryRescan
+    case folderChanges
+    case albumArtwork
+    case artistArtwork
+    case playbackSession
+    case jellyfinCaching
+    case bandcampCaching
+
+    var title: String {
+        switch self {
+        case .libraryRefresh: "Library refresh"
+        case .libraryRescan: "Library rescan"
+        case .folderChanges: "Folder change check"
+        case .albumArtwork: "Album artwork lookup"
+        case .artistArtwork: "Artist artwork lookup"
+        case .playbackSession: "Playback session save"
+        case .jellyfinCaching: "Jellyfin audio caching"
+        case .bandcampCaching: "Bandcamp audio caching"
+        }
+    }
+
+    /// Whether heavy writes are normal for this activity (rewriting tracks with
+    /// artwork, downloading audio) rather than a sign of a bug.
+    var isExpectedToWriteHeavily: Bool {
+        switch self {
+        case .libraryRescan, .folderChanges, .albumArtwork, .artistArtwork, .jellyfinCaching, .bandcampCaching: true
+        case .libraryRefresh, .playbackSession: false
+        }
+    }
+}
+
+/// Disk writes measured around each activity. Measurements are approximate:
+/// writes from anything running at the same time are counted too.
+struct DiskWriteActivityLog: Sendable {
+    private var entries: [(date: Date, activity: DiskWriteActivity, bytes: UInt64)] = []
+
+    mutating func record(_ activity: DiskWriteActivity, bytes: UInt64, at date: Date) {
+        entries.append((date, activity, bytes))
+    }
+
+    mutating func prune(before date: Date) {
+        entries.removeAll { $0.date < date }
+    }
+
+    func summary(since start: Date, windowBytes: UInt64) -> String {
+        var totals: [DiskWriteActivity: (count: Int, bytes: UInt64)] = [:]
+        for entry in entries where entry.date >= start {
+            let current = totals[entry.activity] ?? (0, 0)
+            totals[entry.activity] = (current.count + 1, current.bytes + entry.bytes)
+        }
+        let ranked = totals.sorted { $0.value.bytes > $1.value.bytes }
+        let attributed = ranked.reduce(UInt64(0)) { $0 + $1.value.bytes }
+        let unattributed = windowBytes > attributed ? windowBytes - attributed : 0
+
+        var lines = ranked.map { activity, total in
+            let note = activity.isExpectedToWriteHeavily ? "normally heavy" : "should be tiny"
+            return "  \(activity.title) ×\(total.count): \(Self.format(total.bytes)) (\(note))"
+        }
+        lines.append("  Unattributed: \(Self.format(unattributed))")
+
+        let verdict: String
+        if let top = ranked.first, top.value.bytes >= unattributed {
+            verdict = top.key.isExpectedToWriteHeavily
+                ? "Most writes came from \(top.key.title), which normally writes a lot. Probably fine unless this repeats every hour."
+                : "Most writes came from \(top.key.title), which should write almost nothing. Likely a bug."
+        } else {
+            verdict = "Most writes came from code that isn't tracked here. Likely a bug."
+        }
+        lines.append("  Verdict: \(verdict)")
+        return lines.joined(separator: "\n")
+    }
+
+    static func format(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+    }
+}
+
+/// Snapshot of the process's disk-write counter, taken when an activity starts.
+struct DiskWriteMark: Sendable {
+    fileprivate let bytes: UInt64?
+}
+
+/// Samples this process's physical disk writes and logs a warning when they run
+/// above `DiskWriteWindow.defaultThresholdBytes` per hour.
+final class DiskWriteMonitor: @unchecked Sendable {
+    static let shared = DiskWriteMonitor()
+
+    private let queue = DispatchQueue(label: "uziq.disk-write-monitor", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var window = DiskWriteWindow()
+    private var activities = DiskWriteActivityLog()
+
+    static func mark() -> DiskWriteMark {
+        DiskWriteMark(bytes: bytesWrittenSinceLaunch())
+    }
+
+    /// Credits the bytes written since `mark` to `activity`.
+    func attribute(_ activity: DiskWriteActivity, since mark: DiskWriteMark) {
+        guard let start = mark.bytes,
+              let end = Self.bytesWrittenSinceLaunch(),
+              end > start else { return }
+        let date = Date.now
+        queue.async { [self] in activities.record(activity, bytes: end - start, at: date) }
+    }
+
+    static func bytesWrittenSinceLaunch() -> UInt64? {
+        var info = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0)
+            }
+        }
+        return result == 0 ? info.ri_diskio_byteswritten : nil
+    }
+
+    func start(interval: TimeInterval = 5 * 60) {
+        queue.async { [self] in
+            guard timer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: interval, leeway: .seconds(30))
+            timer.setEventHandler { [weak self] in self?.sample() }
+            self.timer = timer
+            timer.resume()
+        }
+    }
+
+    private func sample() {
+        let now = Date.now
+        activities.prune(before: now.addingTimeInterval(-2 * window.window))
+        guard let bytes = Self.bytesWrittenSinceLaunch(),
+              let warning = window.record(cumulativeBytes: bytes, at: now) else { return }
+        let minutes = max(1, Int((warning.span / 60).rounded()))
+        DiagnosticsLog.shared.record(
+            "disk",
+            "High disk writes: \(DiskWriteActivityLog.format(warning.bytes)) in the last \(minutes) min "
+                + "(\(DiskWriteActivityLog.format(bytes)) since launch). Activity in this window:\n"
+                + activities.summary(since: now.addingTimeInterval(-warning.span), windowBytes: warning.bytes)
+        )
     }
 }

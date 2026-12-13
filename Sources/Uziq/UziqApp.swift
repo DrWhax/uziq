@@ -136,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         DiagnosticsLog.shared.record("app", "Uziq launched")
+        DiskWriteMonitor.shared.start()
         installWorkspaceObservers()
         installTerminationSignalHandlers()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in

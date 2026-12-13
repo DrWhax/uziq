@@ -617,6 +617,8 @@ final class JellyfinStore {
             itemID: item.id,
             parameters: .init(container: item.container, isStatic: true)
         )
+        let diskMark = DiskWriteMonitor.mark()
+        defer { DiskWriteMonitor.shared.attribute(.jellyfinCaching, since: diskMark) }
         let temporaryURL = try await client.download(for: request).value
         try Task.checkCancellation()
         if FileManager.default.fileExists(atPath: destination.path) {

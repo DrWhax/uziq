@@ -945,6 +945,8 @@ final class BandcampStore {
         let destination = cache.directory.appendingPathComponent("\(details.bandID)-\(details.id)-\(track.id).\(extensionName)")
         if FileManager.default.fileExists(atPath: destination.path) { return destination }
 
+        let diskMark = DiskWriteMonitor.mark()
+        defer { DiskWriteMonitor.shared.attribute(.bandcampCaching, since: diskMark) }
         let (temporaryURL, response) = try await URLSession.shared.download(from: source)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw UziqError.metadata("Bandcamp returned an HTTP error while loading the stream.")
