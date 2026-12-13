@@ -88,6 +88,41 @@ final class PlaybackUsabilityTests: XCTestCase {
         XCTAssertEqual(queue.currentItem?.id, first.id)
     }
 
+    @MainActor
+    func testUnchangedQueueWritesOnlyPositionCheckpoint() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("queue-checkpoint-\(UUID()).json")
+        let checkpointURL = url.deletingLastPathComponent()
+            .appendingPathComponent(url.deletingPathExtension().lastPathComponent + "-position.json")
+        defer {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.removeItem(at: checkpointURL)
+        }
+        let queue = PlaybackQueueStore(sessionURL: url)
+        let first = item("first"), second = item("second")
+        queue.replace(with: [first, second], startingAt: second)
+        let sessionAfterReplace = try Data(contentsOf: url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        // Re-assigning the same shuffle state persists without changing the queue.
+        queue.shuffleEnabled = queue.shuffleEnabled
+        XCTAssertEqual(try Data(contentsOf: url), sessionAfterReplace)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkpointURL.path))
+
+        // A newer checkpoint position for the current item wins on restore.
+        try Data(#"{"itemID":"\#(second.id.uuidString)","position":42.5}"#.utf8).write(to: checkpointURL)
+        XCTAssertEqual(PlaybackQueueStore(sessionURL: url).restoredPosition, 42.5, accuracy: 0.001)
+
+        // A checkpoint for another item is ignored.
+        try Data(#"{"itemID":"\#(first.id.uuidString)","position":99}"#.utf8).write(to: checkpointURL)
+        XCTAssertNotEqual(PlaybackQueueStore(sessionURL: url).restoredPosition, 99)
+
+        // A real change rewrites the session and drops the stale checkpoint.
+        queue.repeatMode = .all
+        XCTAssertNotEqual(try Data(contentsOf: url), sessionAfterReplace)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkpointURL.path))
+        XCTAssertEqual(PlaybackQueueStore(sessionURL: url).repeatMode, .all)
+    }
+
     private func item(_ id: String) -> UnifiedQueueItem {
         UnifiedQueueItem(historyLocalID: id, url: URL(fileURLWithPath: "/tmp/nonexistent-\(id).flac"), title: id, artist: "Artist", album: "Album")
     }

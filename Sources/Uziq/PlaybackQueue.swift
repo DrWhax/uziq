@@ -147,6 +147,14 @@ private struct PlaybackSession: Codable {
     let volume: Float
 }
 
+/// Small file written instead of the full session when only the playback
+/// position moved. A long queue makes playback-session.json hundreds of KB,
+/// so rewriting it on every checkpoint adds up to gigabytes a day.
+private struct PlaybackPositionCheckpoint: Codable {
+    let itemID: UUID
+    let position: Double
+}
+
 @MainActor
 @Observable
 final class PlaybackQueueStore {
@@ -273,6 +281,8 @@ final class PlaybackQueueStore {
     @ObservationIgnored private var spotifyPlaybackSeen = false
     @ObservationIgnored private var jellyfinPrefetchedItemID: String?
     @ObservationIgnored private var lastPositionCheckpoint = Date.distantPast
+    /// Encoded session minus its position, as last written to disk.
+    @ObservationIgnored private var lastPersistedSessionStructure: Data?
     @ObservationIgnored private var isDispatching = false
     @ObservationIgnored private var isRestoringSession = false
     @ObservationIgnored private let sessionURLOverride: URL?
@@ -960,8 +970,8 @@ final class PlaybackQueueStore {
         }
         recordSpotifyPlaybackIfNeeded()
         // Structural queue changes persist immediately. During playback, a
-        // 15-second crash-recovery checkpoint avoids repeatedly encoding and
-        // atomically rewriting a potentially large queue.
+        // 15-second crash-recovery checkpoint stores only the position, since
+        // the queue is unchanged (see persistSession()).
         if isPlaying, Date.now.timeIntervalSince(lastPositionCheckpoint) >= 15 {
             persistSession()
         }
@@ -1126,6 +1136,12 @@ final class PlaybackQueueStore {
         return base.appendingPathComponent("playback-session.json")
     }
 
+    private var positionCheckpointURL: URL {
+        let session = sessionURL
+        return session.deletingLastPathComponent()
+            .appendingPathComponent(session.deletingPathExtension().lastPathComponent + "-position.json")
+    }
+
     private func restoreSession() {
         guard let data = try? Data(contentsOf: sessionURL),
               let session = try? JSONDecoder().decode(PlaybackSession.self, from: data) else { return }
@@ -1134,26 +1150,64 @@ final class PlaybackQueueStore {
         items = session.items
         currentIndex = session.currentIndex.flatMap { session.items.indices.contains($0) ? $0 : nil }
         restoredPosition = max(0, session.position)
+        if let checkpointData = try? Data(contentsOf: positionCheckpointURL),
+           let checkpoint = try? JSONDecoder().decode(PlaybackPositionCheckpoint.self, from: checkpointData),
+           checkpoint.itemID == currentItem?.id {
+            restoredPosition = max(0, checkpoint.position)
+        }
         shuffleEnabled = session.shuffleEnabled
         repeatMode = session.repeatMode
         volume = min(1, max(0, session.volume))
+        lastPersistedSessionStructure = encodedSessionStructure()
     }
 
-    private func persistSession() {
-        let session = PlaybackSession(
+    private func makeSession(position: Double) -> PlaybackSession {
+        PlaybackSession(
             items: items,
             currentIndex: currentIndex,
-            position: currentTime,
+            position: position,
             shuffleEnabled: shuffleEnabled,
             repeatMode: repeatMode,
             volume: volume
         )
-        guard let data = try? JSONEncoder().encode(session) else { return }
+    }
+
+    private static func makeSessionEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return encoder
+    }
+
+    private func encodedSessionStructure() -> Data? {
+        try? Self.makeSessionEncoder().encode(makeSession(position: 0))
+    }
+
+    private func persistSession() {
+        guard let structure = encodedSessionStructure() else { return }
+        // Only the position moved (pause, resume, periodic checkpoint): keep the
+        // large session file and write the small position checkpoint instead.
+        if structure == lastPersistedSessionStructure {
+            persistPositionCheckpoint()
+            return
+        }
+        guard let data = try? Self.makeSessionEncoder().encode(makeSession(position: currentTime)) else { return }
         do {
             try data.write(to: sessionURL, options: .atomic)
+            // The full session now carries the newest position.
+            try? FileManager.default.removeItem(at: positionCheckpointURL)
+            lastPersistedSessionStructure = structure
             lastPositionCheckpoint = .now
         } catch {
             // Playback persistence is best-effort; playback itself must continue.
         }
+    }
+
+    private func persistPositionCheckpoint() {
+        guard let itemID = currentItem?.id,
+              let data = try? JSONEncoder().encode(
+                PlaybackPositionCheckpoint(itemID: itemID, position: currentTime)
+              ) else { return }
+        try? data.write(to: positionCheckpointURL, options: .atomic)
+        lastPositionCheckpoint = .now
     }
 }
