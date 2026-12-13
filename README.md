@@ -84,7 +84,8 @@ Uziq also publishes the current title, artist, album, artwork, duration, and pla
 
 - **App Sandbox:** Uziq can read only the music folders you add (through security-scoped bookmarks) and its own container. It has no access to the rest of your home folder. Its data is in `~/Library/Containers/com.crambledeggs.uziq`.
 - **Artwork worker:** all image parsing runs in a separate XPC service, `ArtworkService.xpc`. It has a stricter sandbox: outgoing network only and no access to your files. Uziq builds images from the worker's raw pixels and does not parse image files itself. If an image crashes the worker, only that image shows no artwork.
-- **Enhanced Security:** the app and the artwork worker use the macOS Enhanced Security entitlements: hardened heap, read-only platform memory, additional runtime restrictions, and enforced hardware memory tagging on M5 and later. Memory bugs stop the process instead of being exploitable.
+- **Audio worker:** all audio parsing runs in a separate XPC service, `AudioService.xpc`: decoding, tags and waveforms. It has no network access and no file access; Uziq opens each file and passes the worker only that open file. FLAC, MP3, AAC (M4A) and WAV/AIFF are decoded by Uziq's own decoders, written in Swift with strict memory safety (no unsafe code) and checked sample by sample against Apple's decoders. Other formats (ALAC, HE-AAC, Ogg) fall back to Apple's AudioToolbox inside the same sandbox. If a file crashes the worker, Uziq restarts it and skips that track.
+- **Enhanced Security:** the app and both workers use the macOS Enhanced Security entitlements: hardened heap, read-only platform memory, additional runtime restrictions, and enforced hardware memory tagging on M5 and later. Memory bugs stop the process instead of being exploitable.
 - **Spotify helper:** runs inside Uziq's sandbox. macOS does not allow Enhanced Security for a helper that inherits a sandbox.
 
 ## Track identification
@@ -119,7 +120,7 @@ librespot is an unofficial, reverse-engineered Spotify client. Spotify may chang
 2. Enter the full server address, including `http://` or `https://` and its port.
 3. Enter the Jellyfin username and password, then connect.
 
-The password is used only for sign-in and is never stored. The access token is saved in the macOS Keychain. Uziq downloads the current track into an expiring local cache so AVFoundation can provide stable playback, waveform seeking, and equalization; it prefetches only the next queue item near the end of playback. Files unused for seven days are removed automatically.
+The password is used only for sign-in and is never stored. The access token is saved in the macOS Keychain. Uziq downloads the current track into an expiring local cache for stable playback, waveform seeking, and equalization; it prefetches only the next queue item near the end of playback. Files unused for seven days are removed automatically.
 
 ## Packaging
 

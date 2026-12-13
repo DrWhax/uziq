@@ -102,6 +102,7 @@ let package = Package(
                 "UziqArtworkProtocol",
                 "UziqAudioService",
                 "UziqAudioProtocol",
+                "AudioCodecAPI",
                 .product(name: "JellyfinAPI", package: "jellyfin-sdk-swift")
             ],
             path: "Tests/UziqTests"

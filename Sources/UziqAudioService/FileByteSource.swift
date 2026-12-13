@@ -26,18 +26,36 @@ final class FileByteSource: ByteSource {
             let start = offset - cacheOffset
             return Array(cache[start..<(start + wanted)])
         }
-        let fetch = min(max(wanted, Self.readAhead), length - offset)
-        let bytes: [UInt8]
-        do {
-            try handle.seek(toOffset: UInt64(offset))
-            bytes = [UInt8](try handle.read(upToCount: fetch) ?? Data())
-        } catch {
-            throw .io(error.localizedDescription)
-        }
+        // Small reads fill the read-ahead cache; large ones (decoder windows)
+        // go straight into one array, with no intermediate copies.
         if wanted <= Self.readAhead {
+            let bytes = try pread(at: offset, count: min(Self.readAhead, length - offset))
             cacheOffset = offset
             cache = bytes
+            return bytes.count <= wanted ? bytes : Array(bytes[0..<wanted])
         }
-        return Array(bytes.prefix(wanted))
+        return try pread(at: offset, count: wanted)
+    }
+
+    private func pread(at offset: Int, count: Int) throws(AudioCodecError) -> [UInt8] {
+        let descriptor = handle.fileDescriptor
+        var failure: Int32 = 0
+        let bytes = [UInt8](unsafeUninitializedCapacity: count) { buffer, initialized in
+            var done = 0
+            while done < count {
+                let result = Darwin.pread(descriptor, buffer.baseAddress! + done, count - done, off_t(offset + done))
+                if result > 0 {
+                    done += result
+                } else if result == 0 {
+                    break
+                } else if errno != EINTR {
+                    failure = errno
+                    break
+                }
+            }
+            initialized = done
+        }
+        if failure != 0 { throw .io(String(cString: strerror(failure))) }
+        return bytes
     }
 }

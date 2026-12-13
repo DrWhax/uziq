@@ -1,3 +1,4 @@
+import AudioCodecAPI
 import AVFoundation
 import XCTest
 @testable import Uziq
@@ -159,6 +160,42 @@ final class AudioWorkerTests: XCTestCase {
         XCTAssertTrue(levels.allSatisfy { $0 > 0.2 && $0 <= 1 })
         let scaled = WaveformSampler.scaled(levels)
         XCTAssertEqual(scaled.max() ?? 0, 1, accuracy: 0.0001)
+    }
+
+    func testWaveformOfALongTrackFollowsItsLoudness() throws {
+        // Two minutes whose loudness rises and falls, in both channels.
+        let url = directory.appendingPathComponent("long.wav")
+        let sampleRate = 44_100.0
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: sampleRate, AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
+        ]
+        let file = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+        let frames = AVAudioFrameCount(120 * sampleRate)
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames))
+        buffer.frameLength = frames
+        let data = try XCTUnwrap(buffer.floatChannelData)
+        for index in 0..<Int(frames) {
+            let time = Double(index) / sampleRate
+            let envelope = 0.05 + 0.9 * abs(sin(.pi * time / 60))
+            data[0][index] = Float(envelope * sin(2 * .pi * 220 * time))
+            data[1][index] = Float(envelope * 0.5 * sin(2 * .pi * 330 * time))
+        }
+        try file.write(from: buffer)
+
+        let decoder = try DecoderSelection.open(FileByteSource(handle: FileHandle(forReadingFrom: url)), fileExtension: "wav").0
+        let started = Date()
+        let levels = try AudioService.levels(decoder: decoder, buckets: 120)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+        XCTAssertEqual(levels.count, 120)
+        // Each bucket is one second: the level follows the envelope of both
+        // channels mixed (RMS of a sine is amplitude / √2).
+        for bucket in [0, 15, 30, 45, 59, 75, 90, 119] {
+            let time = Double(bucket) + 0.5
+            let envelope = 0.05 + 0.9 * abs(sin(.pi * time / 60))
+            let expected = envelope * ((1 + 0.25) / 4).squareRoot()
+            XCTAssertEqual(Double(levels[bucket]), expected, accuracy: 0.03, "bucket \(bucket)")
+        }
     }
 
     func testMetadataReportsStreamDetails() async throws {

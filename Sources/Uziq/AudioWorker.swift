@@ -43,6 +43,14 @@ final class AudioWorker: @unchecked Sendable {
     /// Opens a decoding session. Blocks the caller for at most `timeout`;
     /// opening only reads the file's headers.
     func openSynchronously(_ url: URL, timeout: TimeInterval = 8) throws -> OpenResult {
+        do {
+            return try openSynchronouslyOnce(url, timeout: timeout)
+        } catch where Self.isConnectionError(error) {
+            return try openSynchronouslyOnce(url, timeout: timeout)
+        }
+    }
+
+    private func openSynchronouslyOnce(_ url: URL, timeout: TimeInterval) throws -> OpenResult {
         let handle = try FileHandle(forReadingFrom: url)
         let semaphore = DispatchSemaphore(value: 0)
         let box = ResultBox<OpenResult>()
@@ -55,6 +63,14 @@ final class AudioWorker: @unchecked Sendable {
     }
 
     func open(_ url: URL) async throws -> OpenResult {
+        do {
+            return try await openOnce(url)
+        } catch where Self.isConnectionError(error) {
+            return try await openOnce(url)
+        }
+    }
+
+    private func openOnce(_ url: URL) async throws -> OpenResult {
         let handle = try FileHandle(forReadingFrom: url)
         return try await withCheckedThrowingContinuation { continuation in
             let once = ResumeOnceThrowing(continuation)
@@ -111,6 +127,14 @@ final class AudioWorker: @unchecked Sendable {
     // MARK: - Whole-file work
 
     func metadata(for url: URL) async throws -> AudioFileMetadata {
+        do {
+            return try await metadataOnce(for: url)
+        } catch where Self.isConnectionError(error) {
+            return try await metadataOnce(for: url)
+        }
+    }
+
+    private func metadataOnce(for url: URL) async throws -> AudioFileMetadata {
         let handle = try FileHandle(forReadingFrom: url)
         return try await withCheckedThrowingContinuation { continuation in
             let once = ResumeOnceThrowing(continuation)
@@ -132,8 +156,20 @@ final class AudioWorker: @unchecked Sendable {
     }
 
     func waveform(for url: URL, buckets: Int) async -> [Float] {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return [] }
-        let result: [Float]? = try? await withCheckedThrowingContinuation { continuation in
+        let result: [Float]?
+        do {
+            result = try await waveformOnce(for: url, buckets: buckets)
+        } catch where Self.isConnectionError(error) {
+            result = try? await waveformOnce(for: url, buckets: buckets)
+        } catch {
+            result = nil
+        }
+        return (result ?? []).map { $0.isFinite ? min(max($0, 0), 1) : 0 }
+    }
+
+    private func waveformOnce(for url: URL, buckets: Int) async throws -> [Float] {
+        let handle = try FileHandle(forReadingFrom: url)
+        return try await withCheckedThrowingContinuation { continuation in
             let once = ResumeOnceThrowing(continuation)
             DispatchQueue.global().asyncAfter(deadline: .now() + 120) { once.resume(.failure(WorkerError.timedOut)) }
             guard let service = service(onError: { once.resume(.failure($0)) }) else {
@@ -148,7 +184,15 @@ final class AudioWorker: @unchecked Sendable {
                 once.resume(.success(data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }))
             }
         }
-        return (result ?? []).map { $0.isFinite ? min(max($0, 0), 1) : 0 }
+    }
+
+    /// The worker exits when idle and may crash; a request that meets a
+    /// closing connection is worth one retry, which relaunches it. Errors the
+    /// worker reports itself are final.
+    static func isConnectionError(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == NSCocoaErrorDomain
+            && [NSXPCConnectionInterrupted, NSXPCConnectionInvalid].contains(error.code)
     }
 
     // MARK: - Connection

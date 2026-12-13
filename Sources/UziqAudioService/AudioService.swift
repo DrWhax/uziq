@@ -4,6 +4,7 @@ import AudioFLAC
 import AudioMP3
 import AudioPCM
 import AudioTags
+import Darwin.malloc
 import Foundation
 import UziqAudioProtocol
 
@@ -92,11 +93,27 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var sessions: [Int: DecodingSession] = [:]
     private let workQueue = DispatchQueue(label: "com.crambledeggs.uziq.AudioService.work", attributes: .concurrent)
-    /// Limits whole-file work (tags, waveforms) running at once.
+    /// Limits tag reads running at once.
     private let workSlots = DispatchSemaphore(value: 3)
+    /// One waveform at a time: skipping through tracks must not pile them up.
+    private let waveformSlot = DispatchSemaphore(value: 1)
+    /// Ends the worker when it has nothing to do; see `IdleExit`.
+    let idleExit = IdleExit()
+
+    override init() {
+        super.init()
+        idleExit.hasOpenSessions = { [weak self] in
+            guard let self else { return false }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return !self.sessions.isEmpty
+        }
+    }
 
     func open(_ file: FileHandle, fileExtension: String, reply: @escaping (Int, Data?, String?) -> Void) {
+        idleExit.begin()
         workQueue.async { [self] in
+            defer { idleExit.end() }
             do {
                 let source = try FileByteSource(handle: file)
                 let (decoder, name) = try DecoderSelection.open(source, fileExtension: fileExtension)
@@ -117,14 +134,17 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
     }
 
     func read(session id: Int, fromFrame: Int64, maxFrames: Int, reply: @escaping (Data?, Int, Bool, String?) -> Void) {
+        idleExit.begin()
         lock.lock()
         let session = sessions[id]
         lock.unlock()
         guard let session else {
             reply(nil, 0, true, "unknown session")
+            idleExit.end()
             return
         }
-        session.queue.async {
+        session.queue.async { [idleExit] in
+            defer { idleExit.end() }
             session.lastUsed = Date()
             do {
                 let wanted = min(max(1, maxFrames), AudioServiceLimits.maximumFramesPerRead)
@@ -132,10 +152,12 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
                     try session.decoder.seek(toFrame: max(0, fromFrame))
                     session.position = max(0, fromFrame)
                 }
-                var planes = [[Float]](repeating: [], count: session.channels)
+                // Planar output written straight into the reply: channel c
+                // starts at c × wanted, compacted only if the stream ends short.
+                let channels = session.channels
+                var pcm = Data(count: wanted * channels * 4)
                 var frames = 0
                 var ended = false
-                // Fill the request; decoders may return less than asked.
                 while frames < wanted {
                     let chunk = try session.decoder.read(maxFrames: wanted - frames)
                     let count = chunk.first?.count ?? 0
@@ -143,17 +165,29 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
                         ended = true
                         break
                     }
-                    guard chunk.count == session.channels, chunk.allSatisfy({ $0.count == count }) else {
+                    guard chunk.count == channels, count <= wanted - frames, chunk.allSatisfy({ $0.count == count }) else {
                         throw AudioCodecError.malformed("decoder returned inconsistent channels")
                     }
-                    for channel in 0..<session.channels { planes[channel].append(contentsOf: chunk[channel]) }
+                    pcm.withUnsafeMutableBytes { raw in
+                        let destination = raw.bindMemory(to: Float.self)
+                        for channel in 0..<channels {
+                            let start = channel * wanted + frames
+                            chunk[channel].withUnsafeBufferPointer { source in
+                                _ = UnsafeMutableBufferPointer(rebasing: destination[start..<(start + count)]).initialize(from: source)
+                            }
+                        }
+                    }
                     frames += count
                 }
                 session.position += Int64(frames)
-                var pcm = Data(capacity: frames * session.channels * 4)
-                for plane in planes {
-                    plane.withUnsafeBufferPointer { pcm.append(contentsOf: UnsafeRawBufferPointer($0)) }
+                if frames < wanted {
+                    var compact = Data(capacity: frames * channels * 4)
+                    for channel in 0..<channels {
+                        compact.append(pcm[(channel * wanted * 4)..<((channel * wanted + frames) * 4)])
+                    }
+                    pcm = compact
                 }
+                MemoryRelief.shared.soon()
                 reply(pcm, frames, ended, nil)
             } catch {
                 reply(nil, 0, true, Self.message(error))
@@ -162,9 +196,11 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
     }
 
     func close(session id: Int) {
+        idleExit.begin()
         lock.lock()
         sessions[id] = nil
         lock.unlock()
+        idleExit.end()
     }
 
     /// For tests: forget every session, as a restarted worker would.
@@ -175,7 +211,9 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
     }
 
     func metadata(_ file: FileHandle, fileExtension: String, reply: @escaping (Data?, String?) -> Void) {
+        idleExit.begin()
         workQueue.async { [self] in
+            defer { idleExit.end() }
             workSlots.wait()
             defer { workSlots.signal() }
             do {
@@ -202,6 +240,7 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
                 if let (decoder, name) = try? DecoderSelection.open(source, fileExtension: fileExtension) {
                     metadata.stream = DecoderSelection.description(of: decoder, using: name)
                 }
+                MemoryRelief.shared.soon()
                 reply(try JSONEncoder().encode(metadata), nil)
             } catch {
                 reply(nil, Self.message(error))
@@ -210,9 +249,14 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
     }
 
     func waveform(_ file: FileHandle, fileExtension: String, buckets: Int, reply: @escaping (Data?) -> Void) {
+        idleExit.begin()
         workQueue.async { [self] in
-            workSlots.wait()
-            defer { workSlots.signal() }
+            defer { idleExit.end() }
+            waveformSlot.wait()
+            defer {
+                waveformSlot.signal()
+                MemoryRelief.shared.soon()
+            }
             let count = min(max(1, buckets), AudioServiceLimits.maximumWaveformBuckets)
             guard let source = try? FileByteSource(handle: file),
                   let (decoder, _) = try? DecoderSelection.open(source, fileExtension: fileExtension),
@@ -224,29 +268,48 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
         }
     }
 
-    /// RMS level of the first channel in `buckets` equal parts of the track.
+    /// RMS level, over all channels, of `buckets` equal parts of the track.
+    /// Decodes the whole track: sequential decoding is cheap, while seeking
+    /// to sample slices costs far more in files without a seek table.
     static func levels(decoder: any AudioDecoder, buckets: Int) throws -> [Float] {
+        guard buckets > 0 else { return [] }
+        return try fullLevels(decoder: decoder, buckets: buckets)
+    }
+
+    static func fullLevels(decoder: any AudioDecoder, buckets: Int) throws -> [Float] {
         let total = decoder.info.totalFrames ?? 0
         var sums = [Double](repeating: 0, count: buckets)
         var counts = [Int](repeating: 0, count: buckets)
-        var frame: Int64 = 0
-        // Without a known length, collect per-chunk levels and spread them afterwards.
         var chunkLevels: [(sum: Double, count: Int)] = []
+        var frame: Int64 = 0
+        var decodedSamples = 0
         while true {
-            let chunk = try decoder.read(maxFrames: 65_536)
+            let chunk = try decoder.read(maxFrames: 16_384)
             guard let first = chunk.first, !first.isEmpty else { break }
             if total > 0 {
-                for (index, sample) in first.enumerated() where index % 4 == 0 {
-                    let bucket = min(buckets - 1, Int((frame + Int64(index)) * Int64(buckets) / total))
-                    sums[bucket] += Double(sample * sample)
-                    counts[bucket] += 1
+                // Split the chunk where buckets begin and end.
+                var offset = 0
+                while offset < first.count {
+                    let position = frame + Int64(offset)
+                    let bucket = min(buckets - 1, Int(position * Int64(buckets) / total))
+                    let bucketEnd = bucket == buckets - 1 ? Int64.max : (Int64(bucket + 1) * total + Int64(buckets) - 1) / Int64(buckets)
+                    let length = Int(min(Int64(first.count - offset), max(1, bucketEnd - position)))
+                    accumulate(chunk.map { $0[offset..<(offset + length)] }, sum: &sums[bucket], count: &counts[bucket])
+                    offset += length
                 }
             } else {
                 var sum = 0.0
-                for index in stride(from: 0, to: first.count, by: 4) { sum += Double(first[index] * first[index]) }
-                chunkLevels.append((sum, (first.count + 3) / 4))
+                var count = 0
+                accumulate(chunk, sum: &sum, count: &count)
+                chunkLevels.append((sum, count))
             }
             frame += Int64(first.count)
+            // Hand freed decode buffers back as we go (about every 16 MB).
+            decodedSamples += first.count * chunk.count
+            if decodedSamples >= 4_000_000 {
+                decodedSamples = 0
+                malloc_zone_pressure_relief(nil, 0)
+            }
         }
         if total <= 0, !chunkLevels.isEmpty {
             for (index, level) in chunkLevels.enumerated() {
@@ -256,6 +319,13 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
             }
         }
         return (0..<buckets).map { counts[$0] > 0 ? Float((sums[$0] / Double(counts[$0])).squareRoot()) : 0 }
+    }
+
+    private static func accumulate<Samples: Collection<Float>>(_ chunk: [Samples], sum: inout Double, count: inout Int) {
+        for channel in chunk {
+            for sample in channel where sample.isFinite { sum += Double(sample * sample) }
+            count += channel.count
+        }
     }
 
     private func evictOldSessionsLocked() {
@@ -278,8 +348,69 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
     }
 }
 
+/// Ends the worker process once it has been idle for a few seconds with no
+/// open tracks. Under Enhanced Security the hardened allocator keeps freed
+/// memory resident; exiting hands all of it back, and launchd starts the
+/// worker again on the app's next request. Only the real service enables it.
+final class IdleExit: @unchecked Sendable {
+    var isEnabled = false
+    var delay: TimeInterval = 5
+    var hasOpenSessions: () -> Bool = { false }
+    private let lock = NSLock()
+    private var active = 0
+    private var generation = 0
+
+    func begin() {
+        lock.lock()
+        active += 1
+        generation += 1
+        lock.unlock()
+    }
+
+    func end() {
+        lock.lock()
+        active -= 1
+        generation += 1
+        let scheduled = generation
+        let enabled = isEnabled
+        lock.unlock()
+        guard enabled else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [self] in
+            guard !hasOpenSessions() else { return }
+            lock.lock()
+            let idle = active == 0 && generation == scheduled
+            lock.unlock()
+            if idle { exit(0) }
+        }
+    }
+}
+
+/// Hands freed memory back to macOS shortly after a burst of work. The
+/// hardened allocator keeps freed pages resident for a while; without this,
+/// decoding whole files makes the worker's footprint balloon.
+final class MemoryRelief: @unchecked Sendable {
+    static let shared = MemoryRelief()
+    private let queue = DispatchQueue(label: "com.crambledeggs.uziq.AudioService.relief")
+    private var scheduled = false
+
+    func soon() {
+        queue.async { [self] in
+            guard !scheduled else { return }
+            scheduled = true
+            queue.asyncAfter(deadline: .now() + 2) { [self] in
+                scheduled = false
+                malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+    }
+}
+
 final class AudioServiceDelegate: NSObject, NSXPCListenerDelegate {
-    private let service = AudioService()
+    private let service: AudioService = {
+        let service = AudioService()
+        service.idleExit.isEnabled = true
+        return service
+    }()
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         connection.exportedInterface = NSXPCInterface(with: AudioServiceProtocol.self)
