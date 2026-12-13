@@ -57,6 +57,10 @@ enum Command {
     Play,
     Toggle,
     Pause,
+    /// Pause and release the Connect device. Spirc skips past unavailable
+    /// tracks on its own and keeps doing so while merely paused; an inactive
+    /// Spirc stops. The next load re-activates it.
+    Stop,
     Next,
     Previous,
     Seek {
@@ -253,6 +257,7 @@ fn handle_command(
         Command::Play => spirc.play(),
         Command::Toggle => spirc.play_pause(),
         Command::Pause => spirc.pause(),
+        Command::Stop => spirc.disconnect(true),
         Command::Next => spirc.next(),
         Command::Previous => spirc.prev(),
         Command::Seek { position_ms } => spirc.set_position_ms(position_ms),

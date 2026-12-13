@@ -83,6 +83,7 @@ final class SpotifyStore {
     var isStartingPlayback = false
     var playbackRecoveryError: String?
     @ObservationIgnored var helperStartupTimeout: Task<Void, Never>?
+    @ObservationIgnored var unavailableTracks = UnavailableTrackTracker()
     /// Pending Web API volume request; slider drags send only the last value.
     @ObservationIgnored var volumeRequestTask: Task<Void, Never>?
     var playbackMessage: String?

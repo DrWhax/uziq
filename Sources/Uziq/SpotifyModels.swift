@@ -120,6 +120,63 @@ enum SpotifyHelperCompletionAction: Equatable, Sendable {
     case stop
 }
 
+/// Counts tracks the Spotify helper could not stream, so a playlist where every
+/// track fails stops after a few instead of being skipped end to end.
+struct UnavailableTrackTracker: Equatable, Sendable {
+    static let limit = 3
+
+    enum Outcome: Equatable {
+        /// Late event after the limit stopped playback, or after another provider took over.
+        case ignore
+        case skip(consecutiveCount: Int)
+        case stop(consecutiveCount: Int)
+    }
+
+    private(set) var consecutiveCount = 0
+    /// Playback was stopped by the limit. librespot can still report loads and
+    /// failures; they must not replace the explanation or restart the spinner.
+    private(set) var isStopped = false
+    /// Uziq advances its own queue past an unavailable track by restarting the
+    /// helper; that restart keeps counting instead of resetting.
+    private var keepsCountForNextStart = false
+
+    mutating func trackUnavailable(isSuppressed: Bool, advancesWithUziqQueue: Bool) -> Outcome {
+        guard !isStopped, !isSuppressed else { return .ignore }
+        consecutiveCount += 1
+        if consecutiveCount >= Self.limit {
+            isStopped = true
+            keepsCountForNextStart = false
+            return .stop(consecutiveCount: consecutiveCount)
+        }
+        keepsCountForNextStart = advancesWithUziqQueue
+        return .skip(consecutiveCount: consecutiveCount)
+    }
+
+    /// The helper starts loading: a new request, or Uziq advancing its queue.
+    mutating func helperStarted() {
+        if keepsCountForNextStart {
+            keepsCountForNextStart = false
+            isStopped = false
+        } else {
+            reset()
+        }
+    }
+
+    /// Returns false when the event is a late one after the limit stopped playback.
+    mutating func trackStartedPlaying() -> Bool {
+        guard !isStopped else { return false }
+        consecutiveCount = 0
+        return true
+    }
+
+    /// Play, Retry, or another provider taking over.
+    mutating func reset() {
+        consecutiveCount = 0
+        isStopped = false
+        keepsCountForNextStart = false
+    }
+}
+
 struct LibrespotIPCEvent: Decodable, Equatable, Sendable {
     let event: String
     let state: String?

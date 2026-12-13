@@ -29,6 +29,7 @@ extension SpotifyStore {
 
     func suppressForNonSpotifyPlayback() {
         helperStartupTimeout?.cancel()
+        unavailableTracks.reset()
         playbackRecoveryError = nil
         let pauseDirectHelper = Self.shouldPauseDirectHelper(
             supportsDirectControl: librespot.supportsDirectControl,
@@ -68,6 +69,25 @@ extension SpotifyStore {
 
     nonisolated static let premiumRequiredMessage =
         "Your Spotify account is not Premium. Uziq can show your library, but playback through Uziq requires Spotify Premium."
+
+    /// `accountProduct` is nil when the account type is not known yet.
+    nonisolated static func unavailableTrackMessage(consecutiveCount: Int, accountProduct: String?) -> String {
+        let nonPremium = isNonPremium(product: accountProduct)
+        if consecutiveCount < UnavailableTrackTracker.limit {
+            return "Spotify skipped a track that the Uziq helper could not stream."
+                + (nonPremium ? " Streaming through Uziq requires Spotify Premium." : "")
+        }
+        let reason: String
+        if nonPremium {
+            reason = "Your Spotify account is not Premium. Streaming through Uziq requires Spotify Premium."
+        } else if accountProduct == nil {
+            reason = "The tracks may be unavailable in your country. Streaming through Uziq also requires Spotify Premium."
+        } else {
+            reason = "The tracks may be unavailable in your country."
+        }
+        return "Spotify could not stream \(consecutiveCount) tracks in a row, so Uziq stopped playback. " + reason
+    }
+
 
     nonisolated static func helperControlsPlaybackSequence(
         isDirectPlaybackActive: Bool,
@@ -320,6 +340,7 @@ extension SpotifyStore {
     }
 
     func resume() {
+        unavailableTracks.reset()
         if librespot.supportsDirectControl, !isSpotifyPlaybackSuppressed, !librespot.isDirectPlaybackActive {
             let trackURI = playback.flatMap { snapshot in
                 snapshot.itemID == helperPendingItem?.id && helperPendingItem?.kind != .track
@@ -574,6 +595,7 @@ extension SpotifyStore {
         command: () -> Bool
     ) -> Bool {
         guard librespot.supportsDirectControl, let playbackEngine else { return false }
+        unavailableTracks.helperStarted()
         attemptedHelperRecovery = false
         playbackRecoveryError = nil
         isSpotifyPlaybackSuppressed = false
@@ -660,6 +682,7 @@ extension SpotifyStore {
             isStartingPlayback = false
             playbackMessage = nil
         case "loading":
+            guard !unavailableTracks.isStopped else { break }
             isStartingPlayback = true
             playbackMessage = "Loading Spotify audio…"
             updateHelperPlayback(
@@ -668,6 +691,9 @@ extension SpotifyStore {
                 isPlaying: false
             )
         case "playing":
+            // Stopped by the limit: a load that was already in flight must not
+            // clear the explanation. librespot is being paused and released.
+            guard unavailableTracks.trackStartedPlaying() else { break }
             playbackRecoveryError = nil
             error = nil
             isStartingPlayback = false
@@ -697,11 +723,30 @@ extension SpotifyStore {
             )
             advanceAfterHelperTrackCompletion()
         case "unavailable":
-            isStartingPlayback = false
-            playbackMessage = nil
-            error = "Spotify skipped a track that the Uziq helper could not stream."
-            playbackRecoveryError = error
-            advanceAfterHelperTrackCompletion()
+            let outcome = unavailableTracks.trackUnavailable(
+                isSuppressed: isSpotifyPlaybackSuppressed,
+                advancesWithUziqQueue: helperAdvancesWithUziqQueue
+            )
+            switch outcome {
+            case .ignore:
+                break
+            case .skip(let count):
+                isStartingPlayback = false
+                playbackMessage = nil
+                error = Self.unavailableTrackMessage(consecutiveCount: count, accountProduct: accountProduct)
+                playbackRecoveryError = error
+                advanceAfterHelperTrackCompletion()
+            case .stop(let count):
+                isStartingPlayback = false
+                playbackMessage = nil
+                error = Self.unavailableTrackMessage(consecutiveCount: count, accountProduct: accountProduct)
+                playbackRecoveryError = error
+                // Every track failing usually means the account or region cannot
+                // stream. librespot skips to the next track by itself, even when
+                // paused, so release the device to stop it walking the context.
+                if !librespot.stopPlayback() { _ = librespot.pause() }
+                updateHelperPlayback(uri: event.uri, isPlaying: false)
+            }
         case "error":
             isStartingPlayback = false
             playbackMessage = nil

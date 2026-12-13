@@ -408,6 +408,74 @@ final class SpotifyTests: XCTestCase {
         XCTAssertTrue(SpotifyStore.isNonPremium(product: "open"))
     }
 
+    func testUnavailableTrackMessagesStopAtLimitAndMatchAccountType() {
+        let limit = UnavailableTrackTracker.limit
+        XCTAssertEqual(limit, 3)
+        XCTAssertEqual(
+            SpotifyStore.unavailableTrackMessage(consecutiveCount: 1, accountProduct: nil),
+            "Spotify skipped a track that the Uziq helper could not stream."
+        )
+        XCTAssertTrue(SpotifyStore.unavailableTrackMessage(consecutiveCount: 1, accountProduct: "free")
+            .contains("requires Spotify Premium"))
+
+        let free = SpotifyStore.unavailableTrackMessage(consecutiveCount: limit, accountProduct: "free")
+        XCTAssertTrue(free.contains("could not stream 3 tracks in a row, so Uziq stopped playback"))
+        XCTAssertTrue(free.contains("not Premium"))
+        let unknown = SpotifyStore.unavailableTrackMessage(consecutiveCount: limit, accountProduct: nil)
+        XCTAssertTrue(unknown.contains("unavailable in your country"))
+        XCTAssertTrue(unknown.contains("also requires Spotify Premium"))
+        let premium = SpotifyStore.unavailableTrackMessage(consecutiveCount: limit, accountProduct: "premium")
+        XCTAssertTrue(premium.hasSuffix("The tracks may be unavailable in your country."))
+    }
+
+    func testUnavailableTrackerStopsContextPlaybackAndIgnoresLibrespotsOwnSkipping() {
+        var tracker = UnavailableTrackTracker()
+        tracker.helperStarted()
+        // Playlist context: librespot advances by itself, no helper restart.
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: false), .skip(consecutiveCount: 1))
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: false), .skip(consecutiveCount: 2))
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: false), .stop(consecutiveCount: 3))
+        // Failures librespot still reports while stopping are ignored, as are late plays.
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: false), .ignore)
+        XCTAssertFalse(tracker.trackStartedPlaying())
+        XCTAssertTrue(tracker.isStopped)
+        // Play or Retry starts over.
+        tracker.reset()
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: false), .skip(consecutiveCount: 1))
+    }
+
+    func testUnavailableTrackerResetsForNewRequestsButCountsUziqQueueAdvances() {
+        var tracker = UnavailableTrackTracker()
+        // Two failures in playlist A, then the user starts playlist B.
+        tracker.helperStarted()
+        _ = tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: false)
+        _ = tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: false)
+        tracker.helperStarted()
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: false), .skip(consecutiveCount: 1))
+
+        // Uziq queue: each advance restarts the helper and keeps counting.
+        tracker.reset()
+        tracker.helperStarted()
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: true), .skip(consecutiveCount: 1))
+        tracker.helperStarted()
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: true), .skip(consecutiveCount: 2))
+        tracker.helperStarted()
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: true), .stop(consecutiveCount: 3))
+    }
+
+    func testUnavailableTrackerIgnoresSuppressedEventsAndResetsOnPlayback() {
+        var tracker = UnavailableTrackTracker()
+        tracker.helperStarted()
+        _ = tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: true)
+        _ = tracker.trackUnavailable(isSuppressed: false, advancesWithUziqQueue: true)
+        // A playable track resets the count.
+        XCTAssertTrue(tracker.trackStartedPlaying())
+        XCTAssertEqual(tracker.consecutiveCount, 0)
+        // Local music took over: late helper failures don't count.
+        XCTAssertEqual(tracker.trackUnavailable(isSuppressed: true, advancesWithUziqQueue: false), .ignore)
+        XCTAssertEqual(tracker.consecutiveCount, 0)
+    }
+
     func testLibrarySnapshotFromOlderVersionDecodesWithoutAccountProduct() throws {
         let json = #"{"clientID":"c","savedAt":0,"profileName":"Listener","playlists":[],"likedSongs":[],"likedSongsTotal":0,"topArtists":[]}"#
         let snapshot = try JSONDecoder().decode(SpotifyLibrarySnapshot.self, from: Data(json.utf8))

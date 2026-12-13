@@ -301,6 +301,18 @@ final class LibrespotService {
         return accepted
     }
 
+    /// Pauses and releases the helper's Connect device so librespot stops
+    /// advancing on its own. Keeps the last load so Play or Retry can reload it.
+    @discardableResult
+    func stopPlayback() -> Bool {
+        let accepted = send(.transport("stop"))
+        if accepted {
+            isDirectPlaybackActive = false
+            isDirectPlaybackPlaying = false
+        }
+        return accepted
+    }
+
     @discardableResult
     func suppressPlayback() -> Bool {
         lastLoadCommand = nil
