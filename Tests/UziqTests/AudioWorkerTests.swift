@@ -95,6 +95,8 @@ final class AudioWorkerTests: XCTestCase {
         let flac = try encode(wav, format: "flac", codec: "flac", name: "tone.flac")
         let flacSource = try await DecodedAudioSource.open(flac, worker: worker)
         XCTAssertEqual(flacSource.description.codec, "FLAC")
+        XCTAssertEqual(flacSource.description.decoder, "uziq", "FLAC uses Uziq's own decoder")
+        XCTAssertEqual(flacSource.description.bitsPerSample, 16)
         let flacDecoded = try await decodeAll(flacSource)
         XCTAssertEqual(flacDecoded, try referenceSamples(flac))
 

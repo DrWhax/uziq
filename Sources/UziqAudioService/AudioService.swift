@@ -1,5 +1,6 @@
 import AudioAAC
 import AudioCodecAPI
+import AudioFLAC
 import AudioMP3
 import AudioPCM
 import AudioTags
@@ -11,25 +12,32 @@ import UziqAudioProtocol
 enum DecoderSelection {
     /// Uziq's memory-safe decoders, tried in order on the file's first bytes.
     static let formats: [any AudioFormatDecoder.Type] = [
+        FLACFormatDecoder.self,
         WAVFormatDecoder.self,
         AIFFFormatDecoder.self,
         MP3FormatDecoder.self,
         AACFormatDecoder.self,
     ]
 
-    /// Decoders to try for a file. An ID3 tag can also precede raw AAC, which
-    /// the MP3 decoder refuses; then the AAC decoder gets a turn.
-    static func candidates(for prefix: [UInt8]) -> [any AudioFormatDecoder.Type] {
+    /// Decoders to try for a file. An ID3 tag can precede FLAC (hiding its
+    /// marker from the first bytes) or raw AAC (which the MP3 decoder
+    /// refuses), so ID3-tagged files get those decoders too.
+    static func candidates(for prefix: [UInt8], source: any ByteSource) -> [any AudioFormatDecoder.Type] {
         var matching = formats.filter { $0.matches(prefix: prefix) }
-        if prefix.starts(with: Array("ID3".utf8)), !matching.contains(where: { $0 == AACFormatDecoder.self }) {
-            matching.append(AACFormatDecoder.self)
+        if prefix.starts(with: Array("ID3".utf8)) {
+            if !matching.contains(where: { $0 == FLACFormatDecoder.self }), FLACFormatDecoder.matches(source: source) {
+                matching.insert(FLACFormatDecoder.self, at: 0)
+            }
+            if !matching.contains(where: { $0 == AACFormatDecoder.self }) {
+                matching.append(AACFormatDecoder.self)
+            }
         }
         return matching
     }
 
     static func open(_ source: FileByteSource, fileExtension: String) throws -> (any AudioDecoder, String) {
         let prefix = (try? source.read(at: 0, count: 64)) ?? []
-        for format in candidates(for: prefix) {
+        for format in candidates(for: prefix, source: source) {
             do {
                 let decoder = try format.open(source)
                 try validate(decoder.info)
