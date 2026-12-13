@@ -736,7 +736,7 @@ struct BandcampClient: BandcampProvider, Sendable {
     private func streamingURL(_ raw: [String: Any]) -> URL? {
         let value = raw["streaming_url"] ?? raw["streaming_urls"]
         if let urls = value as? [String: Any] {
-            let preferred = ["mp3-128", "mp3-v0"].compactMap { urls[$0] }.compactMap(string).first
+            let preferred = ["mp3-128", "mp3-v0"].compactMap { string(urls[$0]) }.first
             return resolvedURL(preferred)
         }
         return resolvedURL(string(value))
