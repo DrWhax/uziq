@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Uziq",
-    platforms: [.macOS(.v15)],
+    platforms: [.macOS("27.0")],
     products: [
         .executable(name: "Uziq", targets: ["Uziq"]),
         .executable(name: "UziqArtworkService", targets: ["UziqArtworkService"])

@@ -24,9 +24,11 @@ Open the repository in Xcode and run the `Uziq` executable target, or use:
 swift run
 ```
 
-The app targets macOS 15 or newer.
+Uziq requires macOS 27 or newer on Apple silicon.
 
-To build a normal, ad-hoc-signed macOS application with hardened runtime enabled, using `Images/logo.png` as its icon:
+`swift run` starts Uziq without its sandbox and without the artwork worker, so artwork does not show. Use `Scripts/build-app.sh` for a complete app.
+
+To build a normal, ad-hoc-signed macOS application, sandboxed and with hardened runtime enabled, using `Images/logo.png` as its icon:
 
 ```sh
 ./Scripts/build-app.sh
@@ -78,6 +80,21 @@ Uziq also publishes the current title, artist, album, artwork, duration, and pla
 - Local / Bandcamp / Spotify / Jellyfin global-search scopes
 - Light/dark system appearance support
 
+## Security
+
+- **App Sandbox:** Uziq can read only the music folders you add (through security-scoped bookmarks) and its own container. It has no access to the rest of your home folder. Its data is in `~/Library/Containers/com.crambledeggs.uziq`.
+- **Artwork worker:** all image parsing runs in a separate XPC service, `ArtworkService.xpc`. It has a stricter sandbox: outgoing network only and no access to your files. Uziq builds images from the worker's raw pixels and does not parse image files itself. If an image crashes the worker, only that image shows no artwork.
+- **Enhanced Security:** the app and the artwork worker use the macOS Enhanced Security entitlements: hardened heap, read-only platform memory, additional runtime restrictions, and enforced hardware memory tagging on M5 and later. Memory bugs stop the process instead of being exploitable.
+- **Spotify helper:** runs inside Uziq's sandbox. macOS does not allow Enhanced Security for a helper that inherits a sandbox.
+
+## Track identification
+
+**Identify with AcoustID** in a track's context menu needs Chromaprint's `fpcalc` and an AcoustID API key in Settings → Metadata. Install `fpcalc` with Homebrew:
+
+```sh
+brew install chromaprint
+```
+
 ## Bandcamp setup
 
 Public Bandcamp search and artist-enabled streams work without an account. Connecting a fan account under Uziq Settings → Bandcamp additionally shows the fan profile, complete purchased collection, wishlist, followed artists, and followed-artist releases; owned tracks use Bandcamp's authenticated high-quality stream when one is available. Follow and wishlist controls update the Bandcamp account directly.
@@ -106,7 +123,7 @@ The password is used only for sign-in and is never stored. The access token is s
 
 ## Packaging
 
-Run `Scripts/build-app.sh release` to create `dist/Uziq.app`. The script builds and bundles `uziq-librespot`, its MIT license, the app icon, and runtime resources; verifies that the helper architecture matches Uziq; and ad-hoc signs the complete app and helper with hardened runtime enabled. Set `UZIQ_LIBRESPOT_PATH=/path/to/helper` only when testing a specific helper build.
+Run `Scripts/build-app.sh release` to create `dist/Uziq.app`. The script builds and bundles `uziq-librespot`, its MIT license, the app icon, and runtime resources; verifies that the helper architecture matches Uziq; adds the artwork worker; and ad-hoc signs the worker, the helper and the app with hardened runtime and their entitlements (`Packaging/*.entitlements`). Set `UZIQ_LIBRESPOT_PATH=/path/to/helper` only when testing a specific helper build.
 
 Run `Scripts/package-release.sh release` to additionally create a compressed DMG, ZIP fallback, and checksum file. The DMG includes an Applications shortcut and first-launch instructions. The artifact filename records the Uziq version and supported architecture, such as `Uziq-1.0.2-macOS-arm64.dmg`.
 
