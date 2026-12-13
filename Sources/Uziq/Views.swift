@@ -105,8 +105,8 @@ struct ContentView: View {
         }
         .onChange(of: globalSearchText) { _, newValue in
             guard searchProvider == .local else { return }
+            // TrackListView refreshes on searchText changes, debounced.
             library.searchText = newValue
-            Task { await library.refresh() }
         }
         .onChange(of: library.selectedSection) { _, selectedSection in
             Task { @MainActor in
