@@ -96,6 +96,8 @@ final class PlaybackEngine {
     @ObservationIgnored private let spotifyPlayerNode = AVAudioPlayerNode()
     @ObservationIgnored private let sourceMixer = AVAudioMixerNode()
     @ObservationIgnored private let equalizer = AVAudioUnitEQ(numberOfBands: 10)
+    /// Decodes local files; tests run the worker's code in-process.
+    @ObservationIgnored var audioWorker: AudioWorker = .shared
     /// The current track, opened in the sandboxed audio worker.
     @ObservationIgnored private var audioSource: DecodedAudioSource?
     @ObservationIgnored private var prefetchedSource: DecodedAudioSource?
@@ -336,7 +338,7 @@ final class PlaybackEngine {
 
     func restore(_ track: Track, at seconds: Double) {
         guard fileExists(track),
-              let source = try? DecodedAudioSource.open(track.url, estimatedDuration: track.duration) else { return }
+              let source = try? DecodedAudioSource.open(track.url, estimatedDuration: track.duration, worker: audioWorker) else { return }
         if isSpotifyPCMActive { endSpotifyPCMStream() }
         finishCrossfadeImmediately()
         NotificationCenter.default.post(name: .uziqLocalPlaybackStarted, object: nil)
@@ -608,7 +610,7 @@ final class PlaybackEngine {
             if prefetchedSourceIndex == index, let prefetchedSource, prefetchedSource.url == queue[index].url {
                 source = prefetchedSource
             } else {
-                source = try DecodedAudioSource.open(queue[index].url, estimatedDuration: queue[index].duration)
+                source = try DecodedAudioSource.open(queue[index].url, estimatedDuration: queue[index].duration, worker: audioWorker)
             }
             prefetchedSource = nil
             prefetchedSourceIndex = nil
@@ -820,8 +822,9 @@ final class PlaybackEngine {
               fileExists(queue[nextIndex]) else { return }
         let track = queue[nextIndex]
         prefetchingSourceIndex = nextIndex
+        let worker = audioWorker
         Task { [weak self] in
-            let source = try? await DecodedAudioSource.open(track.url, estimatedDuration: track.duration)
+            let source = try? await DecodedAudioSource.open(track.url, estimatedDuration: track.duration, worker: worker)
             guard let self else { return }
             if self.prefetchingSourceIndex == nextIndex { self.prefetchingSourceIndex = nil }
             guard let source,
