@@ -1,5 +1,4 @@
 import AppKit
-import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -470,15 +469,21 @@ struct EmptyLibraryView: View {
 struct ArtworkView: View {
     let data: Data?
     @Environment(\.displayScale) private var displayScale
+    /// The last decoded image and the artwork it belongs to; kept while a new
+    /// size decodes, so resizing does not flash the placeholder.
+    @State private var decoded: (dataKey: String, image: NSImage)?
 
     var body: some View {
         GeometryReader { geometry in
-            Group {
-                if let data, let image = ArtworkImageCache.shared.image(
-                    for: data,
+            let request = data.map {
+                ArtworkImageCache.Request(
+                    data: $0,
                     maximumPixelSize: ArtworkImageCache.pixelSize(for: geometry.size, scale: displayScale),
                     filling: geometry.size
-                ) {
+                )
+            }
+            Group {
+                if let image = displayedImage(for: request) {
                     Image(nsImage: image)
                         .resizable()
                         .scaledToFill()
@@ -493,7 +498,25 @@ struct ArtworkView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
             .clipped()
+            .task(id: request?.key) {
+                guard let request else {
+                    decoded = nil
+                    return
+                }
+                guard let image = await ArtworkImageCache.shared.image(for: request) else {
+                    if decoded?.dataKey != request.dataKey { decoded = nil }
+                    return
+                }
+                decoded = (request.dataKey, image)
+            }
         }
+    }
+
+    private func displayedImage(for request: ArtworkImageCache.Request?) -> NSImage? {
+        guard let request else { return nil }
+        if let cached = ArtworkImageCache.shared.cachedImage(for: request) { return cached }
+        if let decoded, decoded.dataKey == request.dataKey { return decoded.image }
+        return nil
     }
 }
 
@@ -518,12 +541,40 @@ struct CachedRemoteArtwork<Placeholder: View>: View {
     }
 }
 
-final class ArtworkImageCache: @unchecked Sendable {
-    static let shared = ArtworkImageCache()
+/// Decoded artwork, shared by every view. Decoding runs in the sandboxed
+/// artwork worker; see `ArtworkWorker`.
+@MainActor
+final class ArtworkImageCache {
+    static let shared = ArtworkImageCache(worker: .shared)
 
+    struct Request: Sendable {
+        let data: Data
+        let maximumPixelSize: Int
+        let aspectRatio: Double
+        let dataKey: String
+        let key: String
+
+        init(data: Data, maximumPixelSize: Int = 768, filling targetSize: CGSize? = nil) {
+            self.data = data
+            self.maximumPixelSize = maximumPixelSize
+            aspectRatio = targetSize.flatMap { size -> Double? in
+                guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+                return Double(size.width / size.height)
+            } ?? 0
+            dataKey = ArtworkImageCache.dataKey(for: data)
+            key = "\(dataKey)-\(maximumPixelSize)-\(aspectRatio)"
+        }
+    }
+
+    private let worker: ArtworkWorker
     private let cache = NSCache<NSString, NSImage>()
+    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    /// Images the worker could not decode, so a broken or hostile file is not
+    /// sent again on every redraw. Cleared when the app restarts.
+    private var failedKeys = Set<String>()
 
-    private init() {
+    init(worker: ArtworkWorker) {
+        self.worker = worker
         cache.countLimit = 180
         cache.totalCostLimit = 64 * 1_024 * 1_024
     }
@@ -534,50 +585,40 @@ final class ArtworkImageCache: @unchecked Sendable {
         return [96, 160, 256, 384, 512, 768].first { CGFloat($0) >= requested } ?? 768
     }
 
-    func image(for data: Data, maximumPixelSize: Int = 768, filling targetSize: CGSize? = nil) -> NSImage? {
-        let aspectRatio = targetSize.flatMap { size -> CGFloat? in
-            guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
-            return size.width / size.height
+    func cachedImage(for request: Request) -> NSImage? {
+        cache.object(forKey: request.key as NSString)
+    }
+
+    func image(for data: Data, maximumPixelSize: Int = 768, filling targetSize: CGSize? = nil) async -> NSImage? {
+        await image(for: Request(data: data, maximumPixelSize: maximumPixelSize, filling: targetSize))
+    }
+
+    func image(for request: Request) async -> NSImage? {
+        if let image = cachedImage(for: request) { return image }
+        guard !failedKeys.contains(request.dataKey) else { return nil }
+        if let task = inFlight[request.key] { return await task.value }
+        let worker = worker
+        let task = Task<NSImage?, Never> {
+            guard let cgImage = await worker.decode(
+                request.data,
+                maximumPixelSize: request.maximumPixelSize,
+                aspectRatio: request.aspectRatio
+            ) else { return nil }
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         }
-        let key = "\(cacheKey(for: data))-\(maximumPixelSize)-\(aspectRatio ?? 0)" as NSString
-        if let image = cache.object(forKey: key) { return image }
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        var decodeSize = maximumPixelSize
-        if let aspectRatio,
-           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let width = properties[kCGImagePropertyPixelWidth] as? NSNumber,
-           let height = properties[kCGImagePropertyPixelHeight] as? NSNumber {
-            var sourceWidth = width.doubleValue
-            var sourceHeight = height.doubleValue
-            let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-            if (5...8).contains(orientation) { swap(&sourceWidth, &sourceHeight) }
-            if sourceWidth > 0, sourceHeight > 0 {
-                let targetWidth = Double(maximumPixelSize) * min(1, Double(aspectRatio))
-                let targetHeight = Double(maximumPixelSize) / max(1, Double(aspectRatio))
-                let fillScale = max(targetWidth / sourceWidth, targetHeight / sourceHeight)
-                // Preserve the previous 768-pixel quality ceiling, while giving
-                // the cropped short edge enough pixels for aspect-fill.
-                decodeSize = Int(min(768, ceil(max(sourceWidth, sourceHeight) * fillScale)))
-            }
+        inFlight[request.key] = task
+        let image = await task.value
+        inFlight[request.key] = nil
+        if let image, let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            cache.setObject(image, forKey: request.key as NSString, cost: cgImage.bytesPerRow * cgImage.height)
+        } else if image == nil {
+            if failedKeys.count > 500 { failedKeys.removeAll() }
+            failedKeys.insert(request.dataKey)
         }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: decodeSize,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return nil
-        }
-        let image = NSImage(
-            cgImage: cgImage,
-            size: NSSize(width: cgImage.width, height: cgImage.height)
-        )
-        cache.setObject(image, forKey: key, cost: cgImage.bytesPerRow * cgImage.height)
         return image
     }
 
-    private func cacheKey(for data: Data) -> NSString {
+    nonisolated static func dataKey(for data: Data) -> String {
         var hash: UInt64 = 14_695_981_039_346_656_037
         for byte in data.prefix(32) {
             hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211
@@ -585,6 +626,6 @@ final class ArtworkImageCache: @unchecked Sendable {
         for byte in data.suffix(32) {
             hash = (hash ^ UInt64(byte)) &* 1_099_511_628_211
         }
-        return "\(data.count)-\(hash)" as NSString
+        return "\(data.count)-\(hash)"
     }
 }

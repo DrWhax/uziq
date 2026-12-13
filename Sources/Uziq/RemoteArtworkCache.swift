@@ -5,13 +5,16 @@ actor RemoteArtworkCache {
     static let shared = RemoteArtworkCache()
     static let retentionInterval: TimeInterval = 30 * 24 * 60 * 60
 
+    /// Downloads an image URL; by default in the sandboxed artwork worker.
+    typealias Fetcher = @Sendable (URL) async -> Data?
+
     private let directory: URL
-    private let session: URLSession
+    private let fetcher: Fetcher
     private let memoryCache = NSCache<NSString, NSData>()
     private var inFlight: [URL: Task<Data?, Never>] = [:]
     private var didPrepare = false
 
-    init(directory: URL? = nil, session: URLSession? = nil) {
+    init(directory: URL? = nil, fetcher: Fetcher? = nil) {
         self.directory = directory ?? FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
@@ -19,16 +22,7 @@ actor RemoteArtworkCache {
             .appendingPathComponent("Uziq", isDirectory: true)
             .appendingPathComponent("ArtworkCache", isDirectory: true)
 
-        if let session {
-            self.session = session
-        } else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.urlCache = nil
-            configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-            configuration.httpMaximumConnectionsPerHost = 6
-            configuration.timeoutIntervalForRequest = 30
-            self.session = URLSession(configuration: configuration)
-        }
+        self.fetcher = fetcher ?? { await ArtworkWorker.shared.imageData(from: $0) }
         memoryCache.countLimit = 320
         memoryCache.totalCostLimit = 32 * 1_024 * 1_024
         try? FileManager.default.createDirectory(at: self.directory, withIntermediateDirectories: true)
@@ -50,14 +44,9 @@ actor RemoteArtworkCache {
         }
 
         if let task = inFlight[url] { return await task.value }
-        let session = session
+        let fetcher = fetcher
         let task = Task<Data?, Never> {
-            var request = URLRequest(url: url)
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            guard let (data, response) = try? await session.data(for: request),
-                  let response = response as? HTTPURLResponse,
-                  (200..<300).contains(response.statusCode),
-                  !data.isEmpty else { return nil }
+            guard let data = await fetcher(url), !data.isEmpty else { return nil }
             return data
         }
         inFlight[url] = task

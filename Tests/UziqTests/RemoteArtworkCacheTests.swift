@@ -15,7 +15,12 @@ final class RemoteArtworkCacheTests: XCTestCase {
         defer { session.invalidateAndCancel() }
 
         let url = try XCTUnwrap(URL(string: "https://images.example.test/release-cover.jpg"))
-        let firstCache = RemoteArtworkCache(directory: directory, session: session)
+        let fetcher: RemoteArtworkCache.Fetcher = { url in
+            guard let (data, response) = try? await session.data(from: url),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            return data
+        }
+        let firstCache = RemoteArtworkCache(directory: directory, fetcher: fetcher)
         async let first = firstCache.data(for: url)
         async let second = firstCache.data(for: url)
         let values = await (first, second)
@@ -24,7 +29,7 @@ final class RemoteArtworkCacheTests: XCTestCase {
         XCTAssertEqual(values.1, ArtworkURLProtocolStub.payload)
         XCTAssertEqual(ArtworkURLProtocolStub.requestCount, 1)
 
-        let restoredCache = RemoteArtworkCache(directory: directory, session: session)
+        let restoredCache = RemoteArtworkCache(directory: directory, fetcher: fetcher)
         let restored = await restoredCache.data(for: url)
         XCTAssertEqual(restored, ArtworkURLProtocolStub.payload)
         XCTAssertEqual(ArtworkURLProtocolStub.requestCount, 1)

@@ -1,5 +1,5 @@
 import CoreGraphics
-import ImageIO
+import UziqArtworkProtocol
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -66,10 +66,12 @@ struct TrackMetadataEditorView: View {
             isPresented: $showingArtworkImporter,
             allowedContentTypes: [.image]
         ) { result in
-            guard case .success(let url) = result,
-                  let data = MetadataArtworkImporter.data(from: url) else { return }
-            artworkData = data
-            artworkChanged = true
+            guard case .success(let url) = result else { return }
+            Task {
+                guard let data = await MetadataArtworkImporter.data(from: url) else { return }
+                artworkData = data
+                artworkChanged = true
+            }
         }
         .confirmationDialog(
             "Discard every Uziq override for this track?",
@@ -269,10 +271,12 @@ struct BatchMetadataEditorView: View {
         }
         .frame(width: 720, height: 560)
         .fileImporter(isPresented: $showingArtworkImporter, allowedContentTypes: [.image]) { result in
-            guard case .success(let url) = result,
-                  let data = MetadataArtworkImporter.data(from: url) else { return }
-            artworkData = data
-            artworkChanged = true
+            guard case .success(let url) = result else { return }
+            Task {
+                guard let data = await MetadataArtworkImporter.data(from: url) else { return }
+                artworkData = data
+                artworkChanged = true
+            }
         }
         .confirmationDialog(
             "Discard every Uziq metadata override for these \(tracks.count) tracks?",
@@ -371,26 +375,14 @@ struct BatchMetadataEditorView: View {
 }
 
 private enum MetadataArtworkImporter {
-    static func data(from url: URL) -> Data? {
+    /// Reads the chosen file and lets the sandboxed artwork worker re-encode
+    /// it, so the image file is never parsed in Uziq's own process.
+    static func data(from url: URL) async -> Data? {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 1_400
-              ] as CFDictionary) else { return nil }
-        let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            output,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) else { return nil }
-        CGImageDestinationAddImage(destination, image, [
-            kCGImageDestinationLossyCompressionQuality: 0.9
-        ] as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return output as Data
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size <= ArtworkServiceLimits.maximumInputBytes,
+              let original = try? Data(contentsOf: url) else { return nil }
+        return await ArtworkWorker.shared.jpeg(from: original, maximumPixelSize: 1_400)
     }
 }

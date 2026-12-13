@@ -5,7 +5,8 @@ let package = Package(
     name: "Uziq",
     platforms: [.macOS(.v15)],
     products: [
-        .executable(name: "Uziq", targets: ["Uziq"])
+        .executable(name: "Uziq", targets: ["Uziq"]),
+        .executable(name: "UziqArtworkService", targets: ["UziqArtworkService"])
     ],
     dependencies: [
         .package(
@@ -21,6 +22,7 @@ let package = Package(
         .executableTarget(
             name: "Uziq",
             dependencies: [
+                "UziqArtworkProtocol",
                 .product(name: "JellyfinAPI", package: "jellyfin-sdk-swift"),
                 .product(name: "SpotifyAPI", package: "SpotifyAPI")
             ],
@@ -34,10 +36,23 @@ let package = Package(
                 .linkedFramework("MediaPlayer")
             ]
         ),
+        // Interface shared by the app and the sandboxed artwork worker.
+        .target(
+            name: "UziqArtworkProtocol",
+            path: "Sources/UziqArtworkProtocol"
+        ),
+        // Sandboxed XPC service: the only code in Uziq that parses images.
+        .executableTarget(
+            name: "UziqArtworkService",
+            dependencies: ["UziqArtworkProtocol"],
+            path: "Sources/UziqArtworkService"
+        ),
         .testTarget(
             name: "UziqTests",
             dependencies: [
                 "Uziq",
+                "UziqArtworkService",
+                "UziqArtworkProtocol",
                 .product(name: "JellyfinAPI", package: "jellyfin-sdk-swift")
             ],
             path: "Tests/UziqTests"

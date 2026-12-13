@@ -270,11 +270,11 @@ struct CoverArtArchiveClient: Sendable {
 
     private func artwork(from url: URL) async throws -> Data? {
         try await ProviderRequestLimiters.coverArtArchive.waitForTurn()
-        var request = URLRequest(url: url)
-        request.setValue("Uziq/1.0 (macOS music player)", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return data
+        let result = await ArtworkWorker.shared.fetch(url, headers: [
+            "User-Agent": "Uziq/1.0 (macOS music player)"
+        ])
+        guard result.statusCode == 200 else { return nil }
+        return result.data
     }
 }
 
@@ -321,10 +321,10 @@ struct LastFMClient: Sendable {
                 imageURL = await artistPageImageURL(decoded.artist.url)
             }
             guard let imageURL else { return nil }
-            var imageRequest = URLRequest(url: imageURL)
-            imageRequest.setValue("Uziq/1.0 (macOS music player; artist artwork)", forHTTPHeaderField: "User-Agent")
-            let (imageData, imageResponse) = try await session.data(for: imageRequest)
-            guard (imageResponse as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+            let imageResult = await ArtworkWorker.shared.fetch(imageURL, headers: [
+                "User-Agent": "Uziq/1.0 (macOS music player; artist artwork)"
+            ])
+            guard imageResult.statusCode == 200, let imageData = imageResult.data else { return nil }
             guard !Self.isPlaceholderImage(imageData) else { return nil }
             return imageData
         } catch {

@@ -139,13 +139,21 @@ final class NowPlayingController {
     private func updateArtwork(for snapshot: NowPlayingSnapshot) {
         artworkTask?.cancel()
         artworkTask = nil
-        artwork = snapshot.artworkData.flatMap(NSImage.init(data:))
-        guard artwork == nil, let url = snapshot.artworkURL else { return }
+        artwork = nil
+        let embedded = snapshot.artworkData
+        let url = snapshot.artworkURL
+        guard embedded != nil || url != nil else { return }
         let itemID = snapshot.itemID
         artworkTask = Task { [weak self] in
-            guard let data = await RemoteArtworkCache.shared.data(for: url),
+            var image: NSImage?
+            if let embedded {
+                image = await ArtworkImageCache.shared.image(for: embedded, maximumPixelSize: 768)
+            }
+            if image == nil, let url, let data = await RemoteArtworkCache.shared.data(for: url) {
+                image = await ArtworkImageCache.shared.image(for: data, maximumPixelSize: 768)
+            }
+            guard let image,
                   !Task.isCancelled,
-                  let image = NSImage(data: data),
                   let self,
                   self.lastSnapshot?.itemID == itemID else { return }
             self.artwork = image
