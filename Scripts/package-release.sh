@@ -39,7 +39,7 @@ hdiutil verify "$dmg_path" >/dev/null
 ditto -c -k --sequesterRsrc --keepParent "$app_dir" "$zip_path"
 unzip -tq "$zip_path" >/dev/null
 
-shasum -a 256 "$dmg_path" "$zip_path" > "$checksums_path"
+(cd "$dist_dir" && shasum -a 256 "${dmg_path:t}" "${zip_path:t}") > "$checksums_path"
 
 echo
 echo "Ad-hoc signature verification:"
