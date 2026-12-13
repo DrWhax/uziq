@@ -435,9 +435,7 @@ struct WaveformView: View {
                 samples = []
                 return
             }
-            samples = await Task.detached(priority: .utility) {
-                WaveformSampler.samples(for: url)
-            }.value
+            samples = await WaveformSampler.samples(for: url)
         }
         .animation(.linear(duration: 0.1), value: progress)
     }

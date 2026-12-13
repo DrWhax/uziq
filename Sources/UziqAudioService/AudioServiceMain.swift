@@ -1,5 +1,12 @@
-// Placeholder; replaced by the audio worker.
+import Foundation
+
 @main
 enum AudioServiceMain {
-    static func main() {}
+    static func main() {
+        let delegate = AudioServiceDelegate()
+        let listener = NSXPCListener.service()
+        listener.delegate = delegate
+        listener.resume()
+        // `resume()` on the service listener does not return.
+    }
 }

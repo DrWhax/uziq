@@ -96,9 +96,14 @@ final class PlaybackEngine {
     @ObservationIgnored private let spotifyPlayerNode = AVAudioPlayerNode()
     @ObservationIgnored private let sourceMixer = AVAudioMixerNode()
     @ObservationIgnored private let equalizer = AVAudioUnitEQ(numberOfBands: 10)
-    @ObservationIgnored private var audioFile: AVAudioFile?
-    @ObservationIgnored private var prefetchedAudioFile: AVAudioFile?
-    @ObservationIgnored private var prefetchedAudioFileIndex: Int?
+    /// The current track, opened in the sandboxed audio worker.
+    @ObservationIgnored private var audioSource: DecodedAudioSource?
+    @ObservationIgnored private var prefetchedSource: DecodedAudioSource?
+    @ObservationIgnored private var prefetchedSourceIndex: Int?
+    @ObservationIgnored private var prefetchingSourceIndex: Int?
+    /// Feeds decoded audio to each local player node.
+    @ObservationIgnored private var schedulers: [ObjectIdentifier: PCMScheduler] = [:]
+    @ObservationIgnored private var connectedFormats: [ObjectIdentifier: AVAudioFormat] = [:]
     @ObservationIgnored private var startingFrame: AVAudioFramePosition = 0
     @ObservationIgnored private var totalFrames: AVAudioFramePosition = 0
     @ObservationIgnored private var sampleRate = 44_100.0
@@ -163,17 +168,21 @@ final class PlaybackEngine {
         audioEngine.attach(spotifyPlayerNode)
         audioEngine.attach(sourceMixer)
         audioEngine.attach(equalizer)
-        audioEngine.connect(primaryPlayerNode, to: sourceMixer, fromBus: 0, toBus: 0, format: nil)
-        audioEngine.connect(transitionPlayerNode, to: sourceMixer, fromBus: 0, toBus: 2, format: nil)
-        audioEngine.connect(
-            spotifyPlayerNode,
-            to: sourceMixer,
-            fromBus: 0,
-            toBus: 1,
-            format: SpotifyPCMConverter.outputFormat
-        )
-        audioEngine.connect(sourceMixer, to: equalizer, format: nil)
-        audioEngine.connect(equalizer, to: audioEngine.mainMixerNode, format: nil)
+        do {
+            try audioEngine.connectNode(primaryPlayerNode, to: sourceMixer, fromBus: 0, toBus: 0, format: nil)
+            try audioEngine.connectNode(transitionPlayerNode, to: sourceMixer, fromBus: 0, toBus: 2, format: nil)
+            try audioEngine.connectNode(
+                spotifyPlayerNode,
+                to: sourceMixer,
+                fromBus: 0,
+                toBus: 1,
+                format: SpotifyPCMConverter.outputFormat
+            )
+            try audioEngine.connectNode(sourceMixer, to: equalizer, format: nil)
+            try audioEngine.connectNode(equalizer, to: audioEngine.mainMixerNode, format: nil)
+        } catch {
+            audioOutputMessage = "Could not set up audio playback: \(error.localizedDescription)"
+        }
         applyLocalVolume()
         spotifyPlayerNode.volume = volume
         configureEqualizerBands()
@@ -326,7 +335,8 @@ final class PlaybackEngine {
     }
 
     func restore(_ track: Track, at seconds: Double) {
-        guard fileExists(track), let file = try? AVAudioFile(forReading: track.url) else { return }
+        guard fileExists(track),
+              let source = try? DecodedAudioSource.open(track.url, estimatedDuration: track.duration) else { return }
         if isSpotifyPCMActive { endSpotifyPCMStream() }
         finishCrossfadeImmediately()
         NotificationCenter.default.post(name: .uziqLocalPlaybackStarted, object: nil)
@@ -334,11 +344,11 @@ final class PlaybackEngine {
         queue = [track]
         currentIndex = 0
         scheduleGeneration += 1
-        primaryPlayerNode.stop()
-        transitionPlayerNode.stop()
-        audioFile = file
-        sampleRate = file.processingFormat.sampleRate
-        totalFrames = file.length
+        stopLocalNode(primaryPlayerNode)
+        stopLocalNode(transitionPlayerNode)
+        audioSource = source
+        sampleRate = source.sampleRate
+        totalFrames = source.length
         currentTrack = track
         currentReplayGainDB = track.replayGainTrackDB ?? track.replayGainAlbumDB
         applyLocalVolume()
@@ -346,7 +356,7 @@ final class PlaybackEngine {
         let restoredSeconds = min(max(0, seconds.isFinite ? seconds : 0), duration)
         let frame = min(totalFrames, AVAudioFramePosition(restoredSeconds * sampleRate))
         currentTime = restoredSeconds
-        schedule(file, from: frame, shouldPlay: false)
+        schedule(source, from: frame, shouldPlay: false)
     }
 
     func playStreaming(
@@ -375,7 +385,7 @@ final class PlaybackEngine {
             isPlaying = false
         } else {
             try? startAudioEngine()
-            playerNode.play()
+            startNode(playerNode)
             isPlaying = playerNode.isPlaying
         }
     }
@@ -391,15 +401,15 @@ final class PlaybackEngine {
     }
 
     func seek(to seconds: Double) {
-        guard let audioFile, !isSpotifyPCMActive else { return }
+        guard let audioSource, !isSpotifyPCMActive else { return }
         finishCrossfadeImmediately()
         let safeSeconds = seconds.isFinite ? max(0, seconds) : 0
         let value = min(safeSeconds, duration > 0 ? duration : safeSeconds)
         let frame = min(totalFrames, max(0, AVAudioFramePosition(value * sampleRate)))
         let shouldResume = isPlaying
         scheduleGeneration += 1
-        playerNode.stop()
-        schedule(audioFile, from: frame, shouldPlay: shouldResume)
+        stopLocalNode(playerNode)
+        schedule(audioSource, from: frame, shouldPlay: shouldResume)
         currentTime = value
     }
 
@@ -432,10 +442,12 @@ final class PlaybackEngine {
         finishCrossfadeImmediately()
         resetStreamingQueue()
         scheduleGeneration += 1
-        primaryPlayerNode.stop()
-        transitionPlayerNode.stop()
+        stopLocalNode(primaryPlayerNode)
+        stopLocalNode(transitionPlayerNode)
         spotifyPlayerNode.stop()
-        audioFile = nil
+        audioSource = nil
+        prefetchedSource = nil
+        prefetchedSourceIndex = nil
         currentTrack = nil
         currentTime = 0
         duration = 0
@@ -489,11 +501,11 @@ final class PlaybackEngine {
            !spotifyHasStartedPlayback,
            spotifyScheduledBuffers.count >= spotifyPrebufferCount {
             spotifyHasStartedPlayback = true
-            spotifyPlayerNode.play()
+            startNode(spotifyPlayerNode)
         } else if spotifyShouldPlay,
                   spotifyHasStartedPlayback,
                   !spotifyPlayerNode.isPlaying {
-            spotifyPlayerNode.play()
+            startNode(spotifyPlayerNode)
         }
     }
 
@@ -510,7 +522,7 @@ final class PlaybackEngine {
             if spotifyHasStartedPlayback,
                !spotifyScheduledBuffers.isEmpty,
                !spotifyPlayerNode.isPlaying {
-                spotifyPlayerNode.play()
+                startNode(spotifyPlayerNode)
             }
         case .paused:
             spotifyShouldPlay = false
@@ -535,7 +547,7 @@ final class PlaybackEngine {
             if spotifyHasStartedPlayback,
                !spotifyScheduledBuffers.isEmpty,
                !spotifyPlayerNode.isPlaying {
-                spotifyPlayerNode.play()
+                startNode(spotifyPlayerNode)
             }
         } else {
             spotifyPlayerNode.pause()
@@ -592,28 +604,28 @@ final class PlaybackEngine {
         }
 
         do {
-            let file: AVAudioFile
-            if prefetchedAudioFileIndex == index, let prefetchedAudioFile {
-                file = prefetchedAudioFile
+            let source: DecodedAudioSource
+            if prefetchedSourceIndex == index, let prefetchedSource, prefetchedSource.url == queue[index].url {
+                source = prefetchedSource
             } else {
-                file = try AVAudioFile(forReading: queue[index].url)
+                source = try DecodedAudioSource.open(queue[index].url, estimatedDuration: queue[index].duration)
             }
-            prefetchedAudioFile = nil
-            prefetchedAudioFileIndex = nil
+            prefetchedSource = nil
+            prefetchedSourceIndex = nil
             scheduleGeneration += 1
-            primaryPlayerNode.stop()
-            transitionPlayerNode.stop()
+            stopLocalNode(primaryPlayerNode)
+            stopLocalNode(transitionPlayerNode)
             try startAudioEngine()
-            audioFile = file
-            sampleRate = file.processingFormat.sampleRate
-            totalFrames = file.length
+            audioSource = source
+            sampleRate = source.sampleRate
+            totalFrames = source.length
             currentIndex = index
             currentTrack = queue[index]
             currentReplayGainDB = queue[index].replayGainTrackDB ?? queue[index].replayGainAlbumDB
             applyLocalVolume()
             currentTime = 0
             duration = sampleRate > 0 ? Double(totalFrames) / sampleRate : 0
-            schedule(file, from: 0, shouldPlay: true)
+            schedule(source, from: 0, shouldPlay: true)
             isPlaying = playerNode.isPlaying
             if isPlaying {
                 NotificationCenter.default.post(name: .uziqTrackPlayed, object: queue[index].id)
@@ -632,33 +644,75 @@ final class PlaybackEngine {
         }
     }
 
-    private func schedule(_ file: AVAudioFile, from frame: AVAudioFramePosition, shouldPlay: Bool) {
+    private func schedule(_ source: DecodedAudioSource, from frame: AVAudioFramePosition, shouldPlay: Bool) {
         startingFrame = frame
         let remaining = max(0, totalFrames - frame)
-        guard remaining > 0 else {
+        guard remaining > 0 || totalFrames == 0 else {
             advanceCurrentTrack()
             return
         }
+        let node = playerNode
+        stopLocalNode(node)
+        do {
+            try connect(node, for: source.format)
+        } catch {
+            handleStreamFailure("Could not play this format: \(error.localizedDescription)")
+            return
+        }
         let generation = scheduleGeneration
-        let frameCount = AVAudioFrameCount(min(remaining, AVAudioFramePosition(UInt32.max)))
-        playerNode.scheduleSegment(
-            file,
-            startingFrame: frame,
-            frameCount: frameCount,
-            at: nil,
-            completionCallbackType: .dataPlayedBack
-        ) { [weak self] _ in
-            Task { @MainActor in
+        let scheduler = PCMScheduler(
+            source: source,
+            node: node,
+            from: frame,
+            onFinished: { [weak self] in
                 guard let self, self.scheduleGeneration == generation else { return }
                 self.advanceCurrentTrack()
+            },
+            onFailure: { [weak self] message in
+                guard let self, self.scheduleGeneration == generation else { return }
+                self.handleStreamFailure(message)
             }
-        }
+        )
+        schedulers[ObjectIdentifier(node)] = scheduler
+        scheduler.start()
         if shouldPlay {
-            playerNode.play()
-            isPlaying = playerNode.isPlaying
+            startNode(node)
+            isPlaying = node.isPlaying
         } else {
             isPlaying = false
         }
+    }
+
+    /// Stops a local player node and the scheduler that feeds it.
+    private func stopLocalNode(_ node: AVAudioPlayerNode) {
+        schedulers.removeValue(forKey: ObjectIdentifier(node))?.cancel()
+        node.stop()
+    }
+
+    private func startNode(_ node: AVAudioPlayerNode) {
+        do {
+            try node.playAudio()
+        } catch {
+            DiagnosticsLog.shared.record("audio", "Could not start a player node: \(error.localizedDescription)")
+        }
+    }
+
+    /// Connects a local player node in the decoded format of its track; the
+    /// mixer converts sample rates and channel layouts.
+    private func connect(_ node: AVAudioPlayerNode, for format: AVAudioFormat) throws {
+        let key = ObjectIdentifier(node)
+        if let current = connectedFormats[key], current == format { return }
+        let bus: AVAudioNodeBus = node === primaryPlayerNode ? 0 : 2
+        audioEngine.disconnectNodeOutput(node)
+        try audioEngine.connectNode(node, to: sourceMixer, fromBus: 0, toBus: bus, format: format)
+        connectedFormats[key] = format
+    }
+
+    /// The worker could not decode the rest of the track: report it and move on.
+    private func handleStreamFailure(_ message: String) {
+        DiagnosticsLog.shared.record("audio", "Playback stopped decoding: \(message)")
+        if let currentTrack { onTrackFailure?(currentTrack, "Could not decode or play this file: \(message)") }
+        advanceCurrentTrack()
     }
 
     private func advanceCurrentTrack() {
@@ -699,12 +753,11 @@ final class PlaybackEngine {
 
     private func startCrossfade(to index: Int) {
         guard queue.indices.contains(index), fileExists(queue[index]) else { return }
-        let nextFile: AVAudioFile
-        if prefetchedAudioFileIndex == index, let prefetchedAudioFile {
-            nextFile = prefetchedAudioFile
-        } else if let opened = try? AVAudioFile(forReading: queue[index].url) {
-            nextFile = opened
-        } else {
+        // Only crossfade into a track already opened in the worker, so the
+        // progress timer never waits on it.
+        guard prefetchedSourceIndex == index, let nextSource = prefetchedSource,
+              nextSource.url == queue[index].url else {
+            prefetchNextLocalFileIfNeeded()
             return
         }
 
@@ -716,21 +769,21 @@ final class PlaybackEngine {
         let overlap = max(0.25, min(crossfadeDuration, duration - currentTime))
 
         scheduleGeneration += 1
-        newNode.stop()
+        stopLocalNode(newNode)
         newNode.volume = 0
         activeLocalPlayerIndex = activeLocalPlayerIndex == 0 ? 1 : 0
-        prefetchedAudioFile = nil
-        prefetchedAudioFileIndex = nil
-        audioFile = nextFile
-        sampleRate = nextFile.processingFormat.sampleRate
-        totalFrames = nextFile.length
+        prefetchedSource = nil
+        prefetchedSourceIndex = nil
+        audioSource = nextSource
+        sampleRate = nextSource.sampleRate
+        totalFrames = nextSource.length
         currentIndex = index
         currentTrack = queue[index]
         currentReplayGainDB = nextGain
         currentTime = 0
         duration = sampleRate > 0 ? Double(totalFrames) / sampleRate : 0
-        schedule(nextFile, from: 0, shouldPlay: false)
-        playerNode.play()
+        schedule(nextSource, from: 0, shouldPlay: false)
+        startNode(playerNode)
         isPlaying = playerNode.isPlaying
         NotificationCenter.default.post(name: .uziqTrackPlayed, object: queue[index].id)
 
@@ -743,7 +796,7 @@ final class PlaybackEngine {
                 oldNode.volume = oldVolume * (1 - progress)
                 newNode.volume = targetVolume * progress
                 if step == steps {
-                    oldNode.stop()
+                    self.stopLocalNode(oldNode)
                     newNode.volume = targetVolume
                     self.crossfadeTask = nil
                 }
@@ -755,22 +808,34 @@ final class PlaybackEngine {
         guard crossfadeTask != nil else { return }
         crossfadeTask?.cancel()
         crossfadeTask = nil
-        inactivePlayerNode.stop()
+        stopLocalNode(inactivePlayerNode)
         playerNode.volume = localVolume(replayGainDB: currentReplayGainDB)
     }
 
     private func prefetchNextLocalFileIfNeeded() {
         let nextIndex = currentIndex + 1
         guard queue.indices.contains(nextIndex),
-              prefetchedAudioFileIndex != nextIndex,
+              prefetchedSourceIndex != nextIndex,
+              prefetchingSourceIndex != nextIndex,
               fileExists(queue[nextIndex]) else { return }
-        prefetchedAudioFile = try? AVAudioFile(forReading: queue[nextIndex].url)
-        prefetchedAudioFileIndex = prefetchedAudioFile == nil ? nil : nextIndex
+        let track = queue[nextIndex]
+        prefetchingSourceIndex = nextIndex
+        Task { [weak self] in
+            let source = try? await DecodedAudioSource.open(track.url, estimatedDuration: track.duration)
+            guard let self else { return }
+            if self.prefetchingSourceIndex == nextIndex { self.prefetchingSourceIndex = nil }
+            guard let source,
+                  self.queue.indices.contains(nextIndex),
+                  self.queue[nextIndex].url == track.url,
+                  self.currentIndex + 1 == nextIndex else { return }
+            self.prefetchedSource = source
+            self.prefetchedSourceIndex = nextIndex
+        }
     }
 
     private func waitForNextTrack() {
         scheduleGeneration += 1
-        playerNode.stop()
+        stopLocalNode(playerNode)
         isPlaying = false
         isWaitingForNextTrack = true
         prefetchNextTrackIfNeeded()
@@ -874,10 +939,10 @@ final class PlaybackEngine {
     }
 
     private func setAudioEngineOutput(_ deviceID: AudioDeviceID) throws {
-        guard let audioUnit = audioEngine.outputNode.audioUnit else {
-            throw AudioOutputError.outputUnitUnavailable
+        try audioEngine.outputNode.withAudioUnit { (audioUnit: borrowing AudioUnit?) throws(any Error) in
+            guard let audioUnit = copy audioUnit else { throw AudioOutputError.outputUnitUnavailable }
+            try AudioOutputDevices.select(deviceID, for: audioUnit)
         }
-        try AudioOutputDevices.select(deviceID, for: audioUnit)
     }
 
     private func switchAudioEngineOutput(to deviceID: AudioDeviceID, reason: String) throws {
@@ -890,8 +955,8 @@ final class PlaybackEngine {
         finishCrossfadeImmediately()
         ignoringConfigurationChangesUntil = .now.addingTimeInterval(1.5)
         scheduleGeneration += 1
-        primaryPlayerNode.stop()
-        transitionPlayerNode.stop()
+        stopLocalNode(primaryPlayerNode)
+        stopLocalNode(transitionPlayerNode)
         if isSpotifyPCMActive { resetSpotifyPCMQueue() }
         audioEngine.stop()
 
@@ -1020,14 +1085,14 @@ final class PlaybackEngine {
     }
 
     private func recoverLocalPlayback(at seconds: Double, shouldPlay: Bool, reason: String) {
-        guard let audioFile, currentTrack != nil else { return }
+        guard let audioSource, currentTrack != nil else { return }
         let safeSeconds = min(max(0, seconds.isFinite ? seconds : 0), duration)
         let frame = min(totalFrames, max(0, AVAudioFramePosition(safeSeconds * sampleRate)))
         do {
             if !audioEngine.isRunning { try startAudioEngine() }
             scheduleGeneration += 1
-            playerNode.stop()
-            schedule(audioFile, from: frame, shouldPlay: shouldPlay)
+            stopLocalNode(playerNode)
+            schedule(audioSource, from: frame, shouldPlay: shouldPlay)
             currentTime = safeSeconds
             DiagnosticsLog.shared.record(
                 "audio",
@@ -1066,11 +1131,11 @@ final class PlaybackEngine {
         resetStreamingQueue()
         finishCrossfadeImmediately()
         scheduleGeneration += 1
-        primaryPlayerNode.stop()
-        transitionPlayerNode.stop()
-        prefetchedAudioFile = nil
-        prefetchedAudioFileIndex = nil
-        audioFile = nil
+        stopLocalNode(primaryPlayerNode)
+        stopLocalNode(transitionPlayerNode)
+        prefetchedSource = nil
+        prefetchedSourceIndex = nil
+        audioSource = nil
         currentTrack = nil
         currentTime = 0
         duration = 0
