@@ -301,9 +301,17 @@ final class AACStreamDecoder: AudioDecoder {
         if bufferStart == buffer[0].count {
             for c in 0..<channels { buffer[c].removeAll(keepingCapacity: true) }
             bufferStart = 0
+        } else {
+            // Drop what has been read: reads rarely end on a frame boundary,
+            // and without this the buffer would keep the whole decoded track.
+            for c in 0..<channels { buffer[c].removeFirst(bufferStart) }
+            bufferStart = 0
         }
         return out
     }
+
+    /// Decoded samples held between reads, for tests.
+    var bufferedFrameCount: Int { buffer[0].count }
 
     func seek(toFrame frame: Int64) throws(AudioCodecError) {
         let target = Int(max(0, min(frame, Int64(totalFrames))))
