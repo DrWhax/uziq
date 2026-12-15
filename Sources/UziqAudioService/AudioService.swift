@@ -4,7 +4,6 @@ import AudioFLAC
 import AudioMP3
 import AudioPCM
 import AudioTags
-import Darwin.malloc
 import Foundation
 import UziqAudioProtocol
 
@@ -187,7 +186,6 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
                     }
                     pcm = compact
                 }
-                MemoryRelief.shared.soon()
                 reply(pcm, frames, ended, nil)
             } catch {
                 reply(nil, 0, true, Self.message(error))
@@ -240,7 +238,6 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
                 if let (decoder, name) = try? DecoderSelection.open(source, fileExtension: fileExtension) {
                     metadata.stream = DecoderSelection.description(of: decoder, using: name)
                 }
-                MemoryRelief.shared.soon()
                 reply(try JSONEncoder().encode(metadata), nil)
             } catch {
                 reply(nil, Self.message(error))
@@ -255,7 +252,6 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
             waveformSlot.wait()
             defer {
                 waveformSlot.signal()
-                MemoryRelief.shared.soon()
             }
             let count = min(max(1, buckets), AudioServiceLimits.maximumWaveformBuckets)
             guard let source = try? FileByteSource(handle: file),
@@ -282,7 +278,6 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
         var counts = [Int](repeating: 0, count: buckets)
         var chunkLevels: [(sum: Double, count: Int)] = []
         var frame: Int64 = 0
-        var decodedSamples = 0
         while true {
             let chunk = try decoder.read(maxFrames: 16_384)
             guard let first = chunk.first, !first.isEmpty else { break }
@@ -304,12 +299,6 @@ final class AudioService: NSObject, AudioServiceProtocol, @unchecked Sendable {
                 chunkLevels.append((sum, count))
             }
             frame += Int64(first.count)
-            // Hand freed decode buffers back as we go (about every 16 MB).
-            decodedSamples += first.count * chunk.count
-            if decodedSamples >= 4_000_000 {
-                decodedSamples = 0
-                malloc_zone_pressure_relief(nil, 0)
-            }
         }
         if total <= 0, !chunkLevels.isEmpty {
             for (index, level) in chunkLevels.enumerated() {
@@ -381,26 +370,6 @@ final class IdleExit: @unchecked Sendable {
             let idle = active == 0 && generation == scheduled
             lock.unlock()
             if idle { exit(0) }
-        }
-    }
-}
-
-/// Hands freed memory back to macOS shortly after a burst of work. The
-/// hardened allocator keeps freed pages resident for a while; without this,
-/// decoding whole files makes the worker's footprint balloon.
-final class MemoryRelief: @unchecked Sendable {
-    static let shared = MemoryRelief()
-    private let queue = DispatchQueue(label: "com.crambledeggs.uziq.AudioService.relief")
-    private var scheduled = false
-
-    func soon() {
-        queue.async { [self] in
-            guard !scheduled else { return }
-            scheduled = true
-            queue.asyncAfter(deadline: .now() + 2) { [self] in
-                scheduled = false
-                malloc_zone_pressure_relief(nil, 0)
-            }
         }
     }
 }
