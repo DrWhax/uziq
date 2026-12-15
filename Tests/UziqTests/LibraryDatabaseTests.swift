@@ -730,6 +730,38 @@ final class LibraryDatabaseTests: XCTestCase {
         )
     }
 
+    func testRefreshesShareOneCopyOfEachArtwork() async throws {
+        let database = LibraryDatabase(databaseURL: URL(fileURLWithPath: ":memory:"))
+        let cover = Data((0..<200_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let other = Data((0..<50_000).map { UInt8(truncatingIfNeeded: $0 &* 17) })
+        func metadata(_ name: String, artwork: Data) -> TrackMetadata {
+            TrackMetadata(
+                url: URL(fileURLWithPath: "/tmp/uziq-art/\(name).flac"), fileName: name,
+                title: name, artist: "A", albumArtist: "A", album: "Album",
+                genre: "", year: "", trackNumber: nil, discNumber: nil, duration: 60,
+                codec: "FLAC", bitrate: nil, sampleRate: nil, artworkData: artwork, lyrics: nil,
+                musicBrainzRecordingID: nil, musicBrainzReleaseID: nil, acoustID: nil,
+                modifiedAt: .now, fileSize: 1
+            )
+        }
+        try await database.upsertBatch([
+            metadata("1", artwork: cover), metadata("2", artwork: cover),
+            metadata("3", artwork: cover), metadata("4", artwork: other),
+        ])
+        func storage(_ data: Data?) -> UnsafeRawPointer? {
+            data?.withUnsafeBytes { $0.baseAddress }
+        }
+        let first = try await database.fetchLibrarySnapshot().allTracks
+        let second = try await database.fetchLibrarySnapshot().allTracks
+        let covers = (first + second).filter { $0.artworkData == cover }.map { storage($0.artworkData) }
+        XCTAssertEqual(covers.count, 6)
+        XCTAssertEqual(Set(covers).count, 1, "every track and refresh shares one copy")
+        XCTAssertEqual(
+            storage(first.first { $0.title == "4" }?.artworkData),
+            storage(second.first { $0.title == "4" }?.artworkData)
+        )
+    }
+
     private func makeMetadata(
         path: String,
         title: String,

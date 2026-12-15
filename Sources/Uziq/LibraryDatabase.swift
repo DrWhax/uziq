@@ -9,6 +9,10 @@ struct LibraryDatabaseHealth: Sendable, Equatable {
 
 actor LibraryDatabase {
     private var connection: OpaquePointer?
+    /// One copy of each distinct artwork image, shared by every track that
+    /// uses it across refreshes; a refresh otherwise loads fresh copies while
+    /// views still hold the previous ones. Trimmed after each full load.
+    private var sharedArtwork: [Data: Data] = [:]
     private let databaseURL: URL
     private let initializationError: String?
 
@@ -259,7 +263,7 @@ actor LibraryDatabase {
             if mostPlayedSince != nil { playCounts[id] = Int(sqlite3_column_int64(statement, 1)) }
         }
         guard let existingByID else {
-            return try loadTracks(orderedIDs: orderedIDs, playCounts: playCounts)
+            return try loadTracks(orderedIDs: orderedIDs, playCounts: playCounts, isWholeLibrary: conditions.isEmpty)
         }
         return orderedIDs.compactMap { id in
             guard var track = existingByID[id] else { return nil }
@@ -273,7 +277,7 @@ actor LibraryDatabase {
     /// one of them into a temporary B-tree, which wrote the entire artwork
     /// payload (hundreds of MB) to disk on every library refresh. Order over
     /// IDs, then fetch the full rows here without ORDER BY or GROUP BY.
-    private func loadTracks(orderedIDs: [String], playCounts: [String: Int] = [:]) throws -> [Track] {
+    private func loadTracks(orderedIDs: [String], playCounts: [String: Int] = [:], isWholeLibrary: Bool = false) throws -> [Track] {
         guard !orderedIDs.isEmpty else { return [] }
         let idsJSON = String(decoding: try JSONEncoder().encode(orderedIDs), as: UTF8.self)
         let statement = try prepare("""
@@ -285,12 +289,15 @@ actor LibraryDatabase {
         bind(idsJSON, to: statement, index: 1)
         var tracksByID: [String: Track] = [:]
         tracksByID.reserveCapacity(orderedIDs.count)
-        var artworkPool: [Data: Data] = [:]
+        var inUse: [Data: Data] = [:]
         while sqlite3_step(statement) == SQLITE_ROW {
-            var track = readTrack(statement, artworkPool: &artworkPool)
+            var track = readTrack(statement, artworkPool: &sharedArtwork)
+            if let artwork = track.artworkData { inUse[artwork] = artwork }
             if let count = playCounts[track.id] { track.playCount = count }
             tracksByID[track.id] = track
         }
+        // Forget images no track uses any more (changed or removed artwork).
+        if isWholeLibrary { sharedArtwork = inUse }
         return orderedIDs.compactMap { tracksByID[$0] }
     }
 

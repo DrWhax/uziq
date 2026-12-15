@@ -574,7 +574,8 @@ final class ArtworkImageCache {
     init(worker: ArtworkWorker) {
         self.worker = worker
         cache.countLimit = 180
-        cache.totalCostLimit = 64 * 1_024 * 1_024
+        // Decoded bitmaps: about 25 large covers or hundreds of list thumbnails.
+        cache.totalCostLimit = 20 * 1_024 * 1_024
     }
 
     static func pixelSize(for size: CGSize, scale: CGFloat) -> Int {
